@@ -3,40 +3,30 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 
 class ComboItem extends Model
 {
-    protected $fillable = ['combo_id', 'product_variant_id', 'quantity', 'flavor_required', 'flavor_selection_count', 'active'];
+    protected $table = 'combo_items';
+
+    protected $guarded = [];
 
     protected function casts(): array
     {
-        return ['quantity' => 'decimal:2', 'flavor_required' => 'boolean', 'flavor_selection_count' => 'integer', 'active' => 'boolean'];
+        return [
+            'restrict_flavors' => 'boolean',
+            'allows_extras' => 'boolean',
+        ];
     }
 
-    public function combo()
+    public function size(): BelongsTo
     {
-        return $this->belongsTo(Combo::class);
+        return $this->belongsTo(ProductSize::class, 'size_id');
     }
 
-    public function variant()
+    public function flavors(): BelongsToMany
     {
-        return $this->belongsTo(ProductVariant::class, 'product_variant_id');
-    }
-
-    public function options()
-    {
-        return $this->hasMany(ComboAllowedOption::class);
-    }
-
-    public function allowedFlavors()
-    {
-        return $this->belongsToMany(ProductFlavor::class, 'combo_allowed_options')
-            ->wherePivotNotNull('product_flavor_id');
-    }
-
-    public function allowedModifiers()
-    {
-        return $this->belongsToMany(Modifier::class, 'combo_allowed_options')
-            ->wherePivotNotNull('modifier_id');
+        return $this->belongsToMany(Flavor::class, 'combo_item_flavors');
     }
 }

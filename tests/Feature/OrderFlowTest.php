@@ -2,559 +2,355 @@
 
 namespace Tests\Feature;
 
-use App\Models\Branch;
-use App\Models\Ingredient;
 use App\Models\InventoryBatch;
-use App\Models\InventoryMovement;
 use App\Models\Order;
-use App\Models\Product;
-use App\Models\ProductVariant;
-use App\Models\Recipe;
-use App\Models\Setting;
-use App\Models\Unit;
-use App\Models\User;
-use App\Services\OrderService;
-use Carbon\CarbonImmutable;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
-use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class OrderFlowTest extends TestCase
 {
-    use RefreshDatabase;
-
-    private User $user;
-
-    private Ingredient $ingredient;
-
-    private ProductVariant $variant;
-
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed();
-        $this->user = User::first();
-        Sanctum::actingAs($this->user);
-        $g = Unit::where('symbol', 'g')->first();
-        $this->ingredient = Ingredient::create(['branch_id' => $this->user->branch_id, 'base_unit_id' => $g->id, 'name' => 'Queso']);
-        $p = Product::create(['branch_id' => $this->user->branch_id, 'name' => 'Pizza', 'type' => 'pizza']);
-        $this->variant = ProductVariant::create(['product_id' => $p->id, 'name' => 'Grande', 'price' => 200]);
-        $r = Recipe::create(['product_variant_id' => $this->variant->id, 'name' => 'Pizza grande']);
-        $r->items()->create(['ingredient_id' => $this->ingredient->id, 'quantity' => 250, 'component' => 'base']);
+        $this->catalog();
+        $this->stock();
     }
 
-    private function stock(float $q): void
+    public function test_half_and_half_price_is_fixed_and_recipe_uses_half_of_each_flavor(): void
     {
-        InventoryBatch::create(['branch_id' => $this->user->branch_id, 'ingredient_id' => $this->ingredient->id, 'received_at' => today(), 'initial_quantity' => $q, 'available_quantity' => $q]);
-    }
-
-    private function order(string $status = 'confirmed'): array
-    {
-        return $this->postJson('/api/orders', ['status' => $status, 'type' => 'pickup', 'contact_name' => 'Cliente local', 'contact_phone' => '5551234567', 'items' => [['product_variant_id' => $this->variant->id, 'quantity' => 1]], 'payments' => $status === 'confirmed' ? [['method' => 'cash', 'amount' => 200]] : []])->assertCreated()->json();
-    }
-
-    private function actingAsRole(string $role): User
-    {
-        $user = User::query()
-            ->whereHas('role', fn ($query) => $query->where('slug', $role))
-            ->firstOrFail();
-        Sanctum::actingAs($user);
-
-        return $user;
-    }
-
-    private function deliveryOrder(bool $collectOnDelivery = false): array
-    {
-        return $this->postJson('/api/orders', [
-            'status' => 'confirmed',
-            'type' => 'delivery',
-            'sales_channel' => 'whatsapp',
-            'collect_on_delivery' => $collectOnDelivery,
-            'delivery' => [
-                'recipient' => 'Cliente entrega',
-                'phone' => '5551234567',
-                'address' => 'Calle Uno 10',
-            ],
-            'items' => [['product_variant_id' => $this->variant->id, 'quantity' => 1]],
-            'payments' => $collectOnDelivery ? [] : [['method' => 'cash', 'amount' => 200]],
-        ])->assertCreated()->json();
-    }
-
-    public function test_delivery_records_its_sales_channel_and_requires_minimum_recipient_data(): void
-    {
-        $payload = [
-            'status' => 'confirmed',
-            'type' => 'delivery',
-            'sales_channel' => 'phone',
-            'delivery' => ['recipient' => 'Ana', 'phone' => '2221234567', 'address' => 'Junta auxiliar San Miguel'],
-            'items' => [['product_variant_id' => $this->variant->id, 'quantity' => 1]],
-            'payments' => [['method' => 'cash', 'amount' => 200]],
-        ];
-
-        $this->postJson('/api/orders', $payload)
+        $response = $this->placeOrder(['items' => [$this->halfAndHalfItem(), ['size_id' => $this->ids['refresco_size'], 'quantity' => 2]]])
             ->assertCreated()
-            ->assertJsonPath('type', 'delivery')
-            ->assertJsonPath('sales_channel', 'phone')
-            ->assertJsonPath('delivery.address', 'Junta auxiliar San Miguel');
+            ->assertJsonPath('subtotal', '304.00')   // 189 + 20 + 45 + 2 × 25
+            ->assertJsonPath('total', '304.00')
+            ->assertJsonPath('daily_number', 1)
+            ->assertJsonPath('status', 'confirmed')
+            ->assertJsonPath('payment_status', 'unpaid');
 
-        unset($payload['delivery']['address']);
-        $this->postJson('/api/orders', $payload)
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors('delivery.address');
+        $pizza = $response->json('items.0');
+        $this->assertSame('189.00', $pizza['unit_price']);
+        $this->assertSame('20.00', $pizza['half_and_half_price']);
+        $this->assertSame('45.00', $pizza['extras_price']);
+        $this->assertSame('0.5000', $pizza['flavors'][0]['fraction']);
+
+        // queso: base 250 + orilla 100 · jamón: 100×½ + 150×½ = 125 · piña: 80×½ = 40
+        $this->assertSame('3650.000', $this->stockOf('queso'));
+        $this->assertSame('1875.000', $this->stockOf('jamon'));
+        $this->assertSame('960.000', $this->stockOf('pina'));
+        $this->assertSame('19.000', $this->stockOf('masa'));
+        $this->assertSame('22.000', $this->stockOf('refresco'));
     }
 
-    public function test_pickup_requires_and_stores_contact_details(): void
+    public function test_cheese_is_taken_from_the_batch_that_expires_first(): void
     {
-        $payload = [
-            'status' => 'confirmed',
-            'type' => 'pickup',
-            'items' => [['product_variant_id' => $this->variant->id, 'quantity' => 1]],
-            'payments' => [['method' => 'cash', 'amount' => 200]],
-        ];
+        $this->placeOrder(['items' => [$this->halfAndHalfItem()]])->assertCreated();
 
-        $this->postJson('/api/orders', $payload)
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors(['contact_name', 'contact_phone']);
-
-        $this->postJson('/api/orders', $payload + [
-            'contact_name' => 'María López',
-            'contact_phone' => '222 123 4567',
-        ])->assertCreated()
-            ->assertJsonPath('contact_name', 'María López')
-            ->assertJsonPath('contact_phone', '222 123 4567');
+        $this->assertSame('650.000', (string) InventoryBatch::find($this->ids['queso_lote_pronto'])->remaining_quantity);
+        $this->assertSame('3000.000', (string) InventoryBatch::find($this->ids['queso_lote_tarde'])->remaining_quantity);
     }
 
-    public function test_order_statuses_notify_kitchen_and_delivery_roles(): void
+    public function test_extra_flavor_count_and_base_only_flavor(): void
     {
-        $this->stock(500);
-        $kitchen = User::query()->whereHas('role', fn ($query) => $query->where('slug', 'cocina'))->firstOrFail();
-        $deliveryUser = User::query()->whereHas('role', fn ($query) => $query->where('slug', 'repartidor'))->firstOrFail();
-        $order = $this->deliveryOrder();
+        $this->placeOrder(['items' => [['size_id' => $this->ids['grande'], 'flavors' => [$this->ids['queso_flavor']]]]])
+            ->assertCreated()->assertJsonPath('total', '189.00');
 
-        $this->postJson("/api/orders/{$order['id']}/send-to-kitchen")->assertOk();
-        $this->assertSame('Nuevo pedido para cocina', $kitchen->notifications()->latest()->first()?->data['title']);
-        $this->assertSame('Nuevo pedido para cocina', $this->user->notifications()->latest()->first()?->data['title']);
+        $this->placeOrder(['items' => [['size_id' => $this->ids['grande'], 'flavors' => []]]])
+            ->assertStatus(422)->assertJsonPath('code', 'invalid_item')
+            ->assertJsonPath('message', 'Elige de 1 a 2 sabores para Pizza tradicional grande.')
+            ->assertJsonStructure(['errors' => ['items.0.flavors']]);
+    }
 
-        foreach (['preparing', 'prepared', 'ready'] as $status) {
-            $this->postJson("/api/orders/{$order['id']}/status", ['status' => $status])->assertOk();
+    public function test_same_idempotency_key_creates_only_one_order(): void
+    {
+        $payload = ['items' => [['size_id' => $this->ids['refresco_size']]]];
+        $first = $this->placeOrder($payload, key: 'reintento-1')->assertCreated();
+        $this->placeOrder($payload, key: 'reintento-1')->assertOk()->assertJsonPath('replayed', true)->assertJsonPath('id', $first->json('id'));
+
+        $this->assertSame(1, Order::count());
+        $this->assertSame('23.000', $this->stockOf('refresco'));
+    }
+
+    public function test_daily_numbers_increase(): void
+    {
+        foreach ([1, 2, 3] as $expected) {
+            $this->placeOrder(['items' => [['size_id' => $this->ids['refresco_size']]]])->assertJsonPath('daily_number', $expected);
         }
-        $this->assertSame('Pedido listo para repartir', $deliveryUser->notifications()->latest()->first()?->data['title']);
     }
 
-    public function test_inventory_is_only_deducted_when_sent_to_kitchen(): void
+    public function test_combo_needs_every_piece_and_charges_extras(): void
     {
-        $this->stock(500);
-        $o = $this->order('pending_payment');
-        $this->assertEquals(500, $this->ingredient->batches()->sum('available_quantity'));
-        $this->assertDatabaseHas('stock_reservations', ['order_id' => $o['id'], 'ingredient_id' => $this->ingredient->id, 'quantity' => 250]);
-        $this->postJson("/api/orders/{$o['id']}/confirm", ['payments' => [['method' => 'cash', 'amount' => 200]]])->assertOk();
-        $this->assertDatabaseMissing('stock_reservations', ['order_id' => $o['id']]);
-        $this->assertEquals(500, $this->ingredient->batches()->sum('available_quantity'));
-        $this->postJson("/api/orders/{$o['id']}/send-to-kitchen")->assertOk()->assertJsonPath('status', 'kitchen_pending');
-        $this->assertEquals(250, $this->ingredient->batches()->sum('available_quantity'));
+        $part = fn (array $extras = []) => ['combo_item_id' => $this->ids['combo_item'], 'flavors' => [$this->ids['jamon_flavor']], 'extras' => $extras];
+
+        $this->placeOrder(['items' => [['type' => 'combo', 'combo_id' => $this->ids['combo'], 'parts' => [$part()]]]])
+            ->assertStatus(422)->assertJsonPath('message', 'Dos grandes: elige 2 × Pizza tradicional Grande.');
+
+        $response = $this->placeOrder(['items' => [['type' => 'combo', 'combo_id' => $this->ids['combo'], 'parts' => [$part([$this->ids['orilla']]), $part()]]]])
+            ->assertCreated()->assertJsonPath('total', '365.00') // 320 + orilla 45
+            ->assertJsonCount(2, 'items.0.parts');
+        $this->assertSame('combo', $response->json('items.0.line_type'));
+        $this->assertSame('3400.000', $this->stockOf('queso')); // 2 × 250 + 100
+        $this->assertSame('1700.000', $this->stockOf('jamon'));  // 2 × 150
     }
 
-    public function test_shortage_requires_explicit_authorization_and_consumes_available_stock(): void
+    public function test_combo_pieces_can_mix_flavors_and_pay_the_same_surcharge_as_alone(): void
     {
-        $this->stock(100);
-        $o = $this->order();
-        $this->assertSame(150, (int) $o['stock_warnings'][0]['shortage']);
-        $this->postJson("/api/orders/{$o['id']}/send-to-kitchen")
-            ->assertUnprocessable()
-            ->assertJsonPath('code', 'stock_shortage')
-            ->assertJsonPath('stock_warnings.0.shortage', 150);
-        $this->assertDatabaseHas('orders', ['id' => $o['id'], 'status' => 'confirmed']);
-        $this->assertEquals(100, $this->ingredient->batches()->sum('available_quantity'));
+        $two = ['combo_item_id' => $this->ids['combo_item'], 'flavors' => [$this->ids['hawaiana'], $this->ids['jamon_flavor']]];
+        $one = ['combo_item_id' => $this->ids['combo_item'], 'flavors' => [$this->ids['jamon_flavor']]];
 
-        $cashier = $this->actingAsRole('cajero');
-        $this->assertFalse($cashier->hasPermission('stock.override'));
-        $this->assertDatabaseHas('permissions', ['slug' => 'stock.override']);
-        $this->postJson("/api/orders/{$o['id']}/send-to-kitchen", ['allow_stock_shortage' => true])
-            ->assertForbidden();
-        $this->assertEquals(100, $this->ingredient->batches()->sum('available_quantity'));
+        // Pizza del paquete en mitad y mitad: se suma el precio fijo, igual que fuera del paquete.
+        $this->placeOrder(['items' => [['type' => 'combo', 'combo_id' => $this->ids['combo'], 'parts' => [$two, $one]]]])
+            ->assertCreated()->assertJsonPath('total', '340.00') // 320 + mitad y mitad 20
+            ->assertJsonPath('items.0.half_and_half_price', '20.00');
 
-        Sanctum::actingAs($this->user);
-        $this->postJson("/api/orders/{$o['id']}/send-to-kitchen", ['allow_stock_shortage' => true])
-            ->assertOk()
-            ->assertJsonPath('status', 'kitchen_pending')
-            ->assertJsonPath('stock_warnings.0.shortage', 150);
-        $this->assertEquals(0, $this->ingredient->batches()->sum('available_quantity'));
-        $this->assertDatabaseHas('orders', [
-            'id' => $o['id'],
-            'stock_shortage_authorized_by' => $this->user->id,
-        ]);
+        // Tamaño sin mitad y mitad (como alitas en el tricombo): se cobra cada sabor extra.
+        DB::table('product_sizes')->where('id', $this->ids['grande'])->update(['allows_half_and_half' => false, 'extra_flavor_price' => 15]);
+        $this->placeOrder(['items' => [['type' => 'combo', 'combo_id' => $this->ids['combo'], 'parts' => [$two, $one]]]])
+            ->assertCreated()->assertJsonPath('total', '335.00') // 320 + 1 sabor extra 15
+            ->assertJsonPath('items.0.extra_flavors_price', '15.00');
+
+        // Si el tamaño ya incluye 2 sabores (como 24 alitas incluyen 3), elegir 2 no cuesta extra.
+        DB::table('product_sizes')->where('id', $this->ids['grande'])->update(['included_flavors' => 2]);
+        $this->placeOrder(['items' => [['type' => 'combo', 'combo_id' => $this->ids['combo'], 'parts' => [$two, $one]]]])
+            ->assertCreated()->assertJsonPath('total', '320.00');
     }
 
-    public function test_cancel_before_preparation_returns_stock_but_after_start_records_waste(): void
+    public function test_included_flavors_cannot_exceed_the_maximum(): void
     {
-        $this->stock(1000);
-        $a = $this->order();
-        $this->postJson("/api/orders/{$a['id']}/send-to-kitchen");
-        $this->postJson("/api/orders/{$a['id']}/cancel")->assertOk();
-        $this->assertEquals(1000, $this->ingredient->batches()->sum('available_quantity'));
-        $b = $this->order();
-        $this->postJson("/api/orders/{$b['id']}/send-to-kitchen");
-        $this->postJson("/api/orders/{$b['id']}/status", ['status' => 'preparing']);
-        $this->postJson("/api/orders/{$b['id']}/cancel", ['comment' => 'Cliente canceló después de iniciar'])->assertOk();
-        $this->assertEquals(750, $this->ingredient->batches()->sum('available_quantity'));
-        $this->assertDatabaseHas('inventory_adjustments', ['reason' => 'preparation_error', 'quantity' => -250]);
+        $this->as('administrador')->putJson("/api/v2/sizes/{$this->ids['grande']}", ['included_flavors' => 5])
+            ->assertStatus(422)->assertJsonPath('code', 'invalid_flavors')
+            ->assertJsonPath('message', 'Los sabores incluidos en el precio no pueden ser más que el máximo de sabores.');
     }
 
-    public function test_preparation_pending_cancellation_is_idempotent(): void
+    public function test_combo_not_available_on_other_days(): void
     {
-        $this->stock(500);
-        $order = $this->order();
-        $this->postJson("/api/orders/{$order['id']}/send-to-kitchen")
-            ->assertOk()
-            ->assertJsonPath('status', 'kitchen_pending');
-
-        $this->postJson("/api/orders/{$order['id']}/cancel", ['comment' => 'Cliente desistió'])
-            ->assertOk()
-            ->assertJsonPath('status', 'cancelled');
-        $this->postJson("/api/orders/{$order['id']}/cancel", ['comment' => 'Reintento de red'])
-            ->assertOk()
-            ->assertJsonPath('status', 'cancelled');
-
-        $this->assertEquals(500, $this->ingredient->batches()->sum('available_quantity'));
-        $this->assertSame(1, InventoryMovement::query()
-            ->where('reference_type', Order::class)
-            ->where('reference_id', $order['id'])
-            ->where('type', 'return')
-            ->count());
-        $this->assertDatabaseCount('inventory_adjustments', 0);
-        $this->assertDatabaseHas('order_status_histories', [
-            'order_id' => $order['id'],
-            'from_status' => 'kitchen_pending',
-            'to_status' => 'cancelled',
-            'comment' => 'Cliente desistió',
-        ]);
-        $this->assertSame(1, DB::table('order_status_histories')
-            ->where('order_id', $order['id'])
-            ->where('to_status', 'cancelled')
-            ->count());
-    }
-
-    public function test_cashier_cannot_cancel_advanced_order_and_admin_requires_a_reason(): void
-    {
-        $this->stock(500);
-        $order = $this->order();
-        $this->postJson("/api/orders/{$order['id']}/send-to-kitchen")->assertOk();
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'preparing'])->assertOk();
-
-        $cashier = $this->actingAsRole('cajero');
-        $this->assertFalse($cashier->hasPermission('orders.cancel_advanced'));
-        $this->assertDatabaseHas('permissions', ['slug' => 'orders.cancel_advanced']);
-        $this->postJson("/api/orders/{$order['id']}/cancel", ['comment' => 'Intento desde caja'])
-            ->assertForbidden();
-        $this->assertDatabaseHas('orders', ['id' => $order['id'], 'status' => 'preparing']);
-        $this->assertDatabaseCount('inventory_adjustments', 0);
-
-        Sanctum::actingAs($this->user);
-        $this->postJson("/api/orders/{$order['id']}/cancel")
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors('comment');
-        $this->postJson("/api/orders/{$order['id']}/cancel", ['comment' => 'Autorizada por gerencia'])
-            ->assertOk()
-            ->assertJsonPath('status', 'cancelled');
-        $this->assertDatabaseHas('inventory_adjustments', [
-            'ingredient_id' => $this->ingredient->id,
-            'reason' => 'preparation_error',
-            'quantity' => -250,
-        ]);
-        $this->assertDatabaseHas('order_status_histories', [
-            'order_id' => $order['id'],
-            'from_status' => 'preparing',
-            'to_status' => 'cancelled',
-            'comment' => 'Autorizada por gerencia',
-        ]);
-    }
-
-    public function test_cancelled_daily_numbers_are_never_reused(): void
-    {
-        $orders = collect(range(1, 4))->map(fn () => $this->order());
-
-        foreach ([2, 3, 4] as $number) {
-            $this->postJson("/api/orders/{$orders[$number - 1]['id']}/cancel")->assertOk();
+        DB::table('combos')->update(['available_days' => 'mon']);
+        if (strtolower(now('America/Mexico_City')->format('D')) === 'mon') {
+            DB::table('combos')->update(['available_days' => 'tue']);
         }
-
-        $this->assertSame(5, $this->order()['daily_number']);
-        $this->assertSame(6, $this->order()['daily_number']);
+        $parts = array_fill(0, 2, ['combo_item_id' => $this->ids['combo_item'], 'flavors' => [$this->ids['jamon_flavor']]]);
+        $this->placeOrder(['items' => [['type' => 'combo', 'combo_id' => $this->ids['combo'], 'parts' => $parts]]])
+            ->assertStatus(422)->assertJsonPath('code', 'combo_unavailable');
     }
 
-    public function test_cancelling_an_intermediate_daily_number_does_not_release_it(): void
+    public function test_product_without_recipe_cannot_be_sold(): void
     {
-        $orders = collect(range(1, 3))->map(fn () => $this->order());
-        $this->postJson("/api/orders/{$orders[1]['id']}/cancel")->assertOk();
-
-        $this->assertSame(4, $this->order()['daily_number']);
+        DB::table('flavor_recipe_items')->where('flavor_id', $this->ids['hawaiana'])->delete();
+        $this->placeOrder(['items' => [['size_id' => $this->ids['grande'], 'flavors' => [$this->ids['hawaiana']]]]])
+            ->assertStatus(422)->assertJsonPath('code', 'recipe_missing')
+            ->assertJsonPath('message', 'Hawaiana en tamaño Grande no tiene receta. Un administrador debe completarla en Recetas.');
     }
 
-    public function test_cancelling_the_last_daily_number_does_not_release_it(): void
+    public function test_missing_stock_blocks_sale_unless_an_admin_authorizes(): void
     {
-        $first = $this->order();
-        $last = $this->order();
-        $this->postJson("/api/orders/{$last['id']}/cancel")->assertOk();
+        $item = ['size_id' => $this->ids['refresco_size'], 'quantity' => 30];
+        $this->placeOrder(['items' => [$item]])
+            ->assertStatus(409)->assertJsonPath('code', 'insufficient_stock')
+            ->assertJsonPath('details.missing.0.name', 'Refresco 600')
+            ->assertJsonPath('details.missing.0.missing', '6.000');
+        $this->assertSame('24.000', $this->stockOf('refresco'));
 
-        $this->assertSame(3, $this->order()['daily_number']);
-        $this->assertSame(1, $first['daily_number']);
+        $this->user('administrador');
+        $this->placeOrder(['items' => [$item], 'allow_shortage' => true, 'approval' => ['username' => 'administrador', 'password' => 'incorrecta']])
+            ->assertStatus(409)->assertJsonPath('details.approval', 'approval_invalid');
+
+        // Aunque tenga permiso, al administrador también se le avisa antes de vender sin insumo.
+        $this->placeOrder(['items' => [$item]], 'administrador')
+            ->assertStatus(409)->assertJsonPath('details.can_override', true);
+
+        $response = $this->placeOrder(['items' => [$item], 'allow_shortage' => true, 'approval' => ['username' => 'administrador', 'password' => 'Secreta123']])->assertCreated();
+        $this->assertSame('-6.000', $this->stockOf('refresco'));
+        $this->assertSame($this->user('administrador')->id, Order::find($response->json('id'))->stock_override_by);
     }
 
-    public function test_daily_number_restarts_when_the_branch_local_day_changes(): void
+    public function test_cash_payment_requires_open_cash_and_computes_change(): void
     {
-        $this->travelTo(CarbonImmutable::parse('2026-09-10 12:00:00 UTC'));
-        $this->assertSame(1, $this->order()['daily_number']);
-        $this->assertSame(2, $this->order()['daily_number']);
+        $payload = ['items' => [$this->halfAndHalfItem()], 'payments' => [['method' => 'cash', 'amount' => 254, 'received_amount' => 300]]];
+        $this->placeOrder($payload)->assertStatus(409)->assertJsonPath('code', 'cash_closed');
+        $this->assertSame(0, Order::count(), 'Si no se pudo cobrar, el pedido no debe quedar a medias.');
 
-        $this->travelTo(CarbonImmutable::parse('2026-09-11 12:00:00 UTC'));
-        $nextDay = $this->order();
-
-        $this->assertSame(1, $nextDay['daily_number']);
-        $this->assertStringStartsWith('2026-09-11', $nextDay['order_date']);
+        $this->openCash();
+        $response = $this->placeOrder($payload)->assertCreated()->assertJsonPath('payment_status', 'paid')->assertJsonPath('paid_total', '254.00');
+        $this->assertSame('46.00', $response->json('payments.0.change_amount'));
     }
 
-    public function test_daily_number_is_independent_between_branches(): void
+    public function test_mixed_payment_and_overpayment(): void
     {
-        $otherBranch = Branch::create(['name' => 'Sucursal alterna', 'code' => 'ALT-NUM']);
-        Order::create([
-            'branch_id' => $otherBranch->id,
-            'user_id' => $this->user->id,
-            'order_date' => today()->toDateString(),
-            'daily_number' => 50,
-            'status' => 'cancelled',
-            'type' => 'pickup',
-        ]);
+        $this->openCash();
+        $id = $this->placeOrder(['items' => [$this->halfAndHalfItem()]])->json('id');
 
-        $this->assertSame(1, $this->order()['daily_number']);
+        $this->as('cajero')->postJson("/api/v2/orders/{$id}/payments", ['payments' => [['method' => 'transfer', 'amount' => 300]]])
+            ->assertStatus(422)->assertJsonPath('code', 'overpayment');
+        $this->as('cajero')->postJson("/api/v2/orders/{$id}/payments", ['payments' => [['method' => 'transfer', 'amount' => 154, 'reference' => 'ABC123'], ['method' => 'cash', 'amount' => 100]]])
+            ->assertOk()->assertJsonPath('payment_status', 'paid');
     }
 
-    public function test_idempotent_order_retry_keeps_the_same_id_and_daily_number(): void
+    public function test_pickup_flow_through_kitchen_and_cannot_hand_over_unpaid(): void
     {
-        $payload = [
-            'status' => 'confirmed',
-            'type' => 'pickup',
-            'contact_name' => 'Cliente local',
-            'contact_phone' => '5551234567',
-            'items' => [['product_variant_id' => $this->variant->id, 'quantity' => 1]],
-            'payments' => [['method' => 'cash', 'amount' => 200]],
-        ];
-        $headers = ['Idempotency-Key' => 'daily-number-retry-001'];
+        $this->openCash();
+        $id = $this->placeOrder(['items' => [$this->halfAndHalfItem()]])->json('id');
 
-        $created = $this->postJson('/api/orders', $payload, $headers)->assertCreated()->json();
-        $retried = $this->postJson('/api/orders', $payload, $headers)->assertOk()->json();
-        $next = $this->order();
+        $this->as('cocina')->getJson('/api/v2/kitchen/orders')->assertOk()->assertJsonPath('data.0.id', $id)
+            ->assertJsonMissingPath('data.0.items.0.line_total');
+        $this->as('cocina')->postJson("/api/v2/orders/{$id}/status", ['status' => 'preparing'])->assertOk()->assertJsonPath('status', 'preparing');
+        $this->as('cocina')->postJson("/api/v2/orders/{$id}/status", ['status' => 'ready'])->assertOk();
+        $this->as('cocina')->postJson("/api/v2/orders/{$id}/status", ['status' => 'completed'])->assertForbidden();
 
-        $this->assertSame($created['id'], $retried['id']);
-        $this->assertSame(1, $retried['daily_number']);
-        $this->assertSame(2, $next['daily_number']);
-        $this->assertDatabaseCount('orders', 2);
+        $this->as('cajero')->postJson("/api/v2/orders/{$id}/status", ['status' => 'completed'])
+            ->assertStatus(409)->assertJsonPath('code', 'payment_pending')->assertJsonPath('message', 'Falta cobrar $254.00 antes de entregar el pedido.');
+        $this->as('cajero')->postJson("/api/v2/orders/{$id}/status", ['status' => 'completed', 'payments' => [['method' => 'cash', 'amount' => 254]]])
+            ->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('payment_status', 'paid');
+
+        $this->as('cocina')->postJson("/api/v2/orders/{$id}/status", ['status' => 'preparing'])->assertStatus(409)->assertJsonPath('code', 'invalid_transition');
     }
 
-    public function test_multiple_consecutive_creations_receive_a_gapless_sequence(): void
+    public function test_delivery_order_charges_zone_fee_and_driver_collects(): void
     {
-        $numbers = collect(range(1, 10))
-            ->map(fn () => $this->order()['daily_number'])
-            ->all();
+        $this->openCash();
+        $response = $this->placeOrder([
+            'type' => 'delivery',
+            'customer' => ['phone' => '55 1234 5678', 'name' => 'Ana'],
+            'delivery' => ['address' => 'Calle 1 #2', 'zone_id' => $this->ids['zone'], 'collect_on_delivery' => true, 'cash_to_bring' => 500],
+            'items' => [$this->halfAndHalfItem()],
+        ])->assertCreated()->assertJsonPath('delivery_fee', '30.00')->assertJsonPath('total', '284.00')
+            ->assertJsonPath('contact_phone', '5512345678');
+        $id = $response->json('id');
+        $this->assertDatabaseHas('customer_addresses', ['address' => 'Calle 1 #2', 'is_default' => 1]);
 
-        $this->assertSame(range(1, 10), $numbers);
+        $this->as('cocina')->postJson("/api/v2/orders/{$id}/status", ['status' => 'ready'])->assertOk();
+        $this->as('repartidor')->getJson('/api/v2/delivery/orders')->assertOk()->assertJsonPath('data.0.amount_to_collect', '284.00');
+        $this->as('repartidor')->postJson("/api/v2/orders/{$id}/status", ['status' => 'out_for_delivery'])->assertOk()
+            ->assertJsonPath('delivery.driver_id', $this->user('repartidor')->id);
+        $this->as('repartidor')->postJson("/api/v2/orders/{$id}/status", ['status' => 'completed', 'payments' => [['method' => 'cash', 'amount' => 284, 'received_amount' => 500]]])
+            ->assertOk()->assertJsonPath('status', 'completed');
+        // El repartidor no ve pagos ni referencias
+        $this->as('repartidor')->getJson("/api/v2/orders/{$id}")->assertOk()->assertJsonMissingPath('payments');
     }
 
-    public function test_kitchen_order_can_advance_until_ready(): void
+    public function test_delivery_requires_zone_when_zones_exist(): void
     {
-        $this->stock(500);
-        $order = $this->order();
-        $this->postJson("/api/orders/{$order['id']}/send-to-kitchen")->assertJsonPath('status', 'kitchen_pending');
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'preparing'])->assertOk()->assertJsonPath('status', 'preparing');
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'prepared'])->assertOk()->assertJsonPath('status', 'prepared');
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'ready'])->assertOk()->assertJsonPath('status', 'ready');
+        $this->placeOrder(['type' => 'delivery', 'contact_phone' => '5512345678', 'delivery' => ['address' => 'Calle 1'], 'items' => [$this->halfAndHalfItem()]])
+            ->assertStatus(422)->assertJsonPath('code', 'zone_required')->assertJsonStructure(['errors' => ['delivery.zone_id']]);
     }
 
-    public function test_pickup_is_completed_by_cashier_after_kitchen_marks_it_ready(): void
+    public function test_cancel_before_kitchen_returns_stock_to_same_batches(): void
     {
-        $this->stock(500);
-        $order = $this->order();
-        $this->postJson("/api/orders/{$order['id']}/send-to-kitchen")->assertOk();
+        $this->user('administrador');
+        $id = $this->placeOrder(['items' => [$this->halfAndHalfItem()]])->json('id');
 
-        $this->actingAsRole('cocina');
-        foreach (['preparing', 'prepared', 'ready'] as $status) {
-            $this->postJson("/api/orders/{$order['id']}/status", ['status' => $status])
-                ->assertOk()
-                ->assertJsonPath('status', $status);
-        }
+        $this->as('cajero')->postJson("/api/v2/orders/{$id}/cancel", ['reason' => 'Cliente se arrepintió'])
+            ->assertStatus(403)->assertJsonPath('code', 'approval_required');
+        $this->as('cajero')->postJson("/api/v2/orders/{$id}/cancel", ['reason' => 'Cliente se arrepintió', 'approval' => ['username' => 'administrador', 'password' => 'Secreta123']])
+            ->assertOk()->assertJsonPath('status', 'cancelled');
 
-        $this->actingAsRole('repartidor');
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'delivered'])
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors('status');
-
-        $cashier = $this->actingAsRole('cajero');
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'delivered'])
-            ->assertOk()
-            ->assertJsonPath('status', 'delivered');
-        $this->assertDatabaseHas('order_status_histories', [
-            'order_id' => $order['id'],
-            'user_id' => $cashier->id,
-            'from_status' => 'ready',
-            'to_status' => 'delivered',
-        ]);
+        $this->assertSame('4000.000', $this->stockOf('queso'));
+        $this->assertSame('1000.000', (string) InventoryBatch::find($this->ids['queso_lote_pronto'])->remaining_quantity);
     }
 
-    public function test_delivery_cannot_skip_on_way_or_be_completed_by_cashier(): void
+    public function test_cancel_after_kitchen_started_keeps_stock_used(): void
     {
-        $this->stock(500);
-        $order = $this->deliveryOrder();
-        $this->postJson("/api/orders/{$order['id']}/send-to-kitchen")->assertOk();
+        $id = $this->placeOrder(['items' => [$this->halfAndHalfItem()]])->json('id');
+        $this->as('cocina')->postJson("/api/v2/orders/{$id}/status", ['status' => 'preparing'])->assertOk();
+        $this->as('administrador')->postJson("/api/v2/orders/{$id}/cancel", ['reason' => 'Se quemó'])->assertOk();
 
-        $this->actingAsRole('cocina');
-        foreach (['preparing', 'prepared', 'ready'] as $status) {
-            $this->postJson("/api/orders/{$order['id']}/status", ['status' => $status])->assertOk();
-        }
-
-        $this->actingAsRole('repartidor');
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'delivered'])
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors('status');
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'on_way'])
-            ->assertOk()
-            ->assertJsonPath('status', 'on_way');
-
-        $this->actingAsRole('cajero');
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'delivered'])
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors('status');
-
-        $delivery = $this->actingAsRole('repartidor');
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'delivered'])
-            ->assertOk()
-            ->assertJsonPath('status', 'delivered');
-        $this->assertDatabaseHas('order_status_histories', [
-            'order_id' => $order['id'],
-            'user_id' => $delivery->id,
-            'from_status' => 'on_way',
-            'to_status' => 'delivered',
-        ]);
+        $this->assertSame('3650.000', $this->stockOf('queso'));
     }
 
-    public function test_pending_payment_expiration_uses_branch_setting(): void
+    public function test_points_are_earned_when_paid_and_reversed_on_cancel(): void
     {
-        Setting::create([
-            'branch_id' => $this->user->branch_id,
-            'key' => 'pending_payment_minutes',
-            'value' => 25,
-        ]);
-        $before = now();
-        $order = $this->order('pending_payment');
+        $this->openCash();
+        $response = $this->placeOrder([
+            'customer' => ['phone' => '5511112222', 'name' => 'Luis'],
+            'items' => [$this->halfAndHalfItem()],
+            'payments' => [['method' => 'cash', 'amount' => 254]],
+        ])->assertCreated();
+        $customerId = $response->json('customer_id');
+        $this->assertSame('25.00', DB::table('customers')->where('id', $customerId)->value('points_balance')); // 254 / 10
 
-        $this->assertTrue(
-            $before->copy()->addMinutes(25)->diffInSeconds($order['pending_expires_at']) <= 2,
-        );
+        // Canjear 10 puntos = $10
+        $second = $this->placeOrder(['customer_id' => $customerId, 'redeem_points' => 10, 'items' => [['size_id' => $this->ids['refresco_size']]]])
+            ->assertCreated()->assertJsonPath('points_discount', '10.00')->assertJsonPath('total', '15.00');
+        $this->assertSame('15.00', DB::table('customers')->where('id', $customerId)->value('points_balance'));
+
+        $this->as('administrador')->postJson("/api/v2/orders/{$second->json('id')}/cancel", ['reason' => 'Error'])->assertOk();
+        $this->assertSame('25.00', DB::table('customers')->where('id', $customerId)->value('points_balance'));
     }
 
-    public function test_active_pending_reservations_reduce_available_stock_for_new_sales(): void
+    public function test_points_expire_after_configured_days_using_oldest_first(): void
     {
-        $this->stock(500);
-        $pending = $this->order('pending_payment');
-        $confirmed = $this->postJson('/api/orders', [
-            'status' => 'confirmed',
-            'type' => 'pickup', 'contact_name' => 'Cliente local', 'contact_phone' => '5551234567',
-            'items' => [['product_variant_id' => $this->variant->id, 'quantity' => 2]],
-            'payments' => [['method' => 'cash', 'amount' => 400]],
-        ])->assertCreated()->json();
+        $this->as('administrador')->putJson('/api/v2/settings', ['loyalty_points_expire_days' => 30])->assertOk()
+            ->assertJsonPath('loyalty_points_expire_days', 30);
+        $this->openCash();
+        $first = $this->placeOrder([
+            'customer' => ['phone' => '5533334444', 'name' => 'Marta'],
+            'items' => [$this->halfAndHalfItem()],
+            'payments' => [['method' => 'cash', 'amount' => 254]],
+        ])->assertCreated(); // gana 25
+        $customerId = $first->json('customer_id');
 
-        $this->postJson("/api/orders/{$confirmed['id']}/send-to-kitchen")
-            ->assertUnprocessable()
-            ->assertJsonPath('code', 'stock_shortage')
-            ->assertJsonPath('stock_warnings.0.available', 250)
-            ->assertJsonPath('stock_warnings.0.shortage', 250);
+        // Canjea 10: se toman de los puntos que vencen primero.
+        $this->placeOrder(['customer_id' => $customerId, 'redeem_points' => 10, 'items' => [['size_id' => $this->ids['refresco_size']]]])->assertCreated();
 
-        $this->postJson("/api/orders/{$pending['id']}/cancel", ['comment' => 'Libera reserva'])->assertOk();
-        $this->postJson("/api/orders/{$confirmed['id']}/send-to-kitchen")
-            ->assertOk()
-            ->assertJsonPath('status', 'kitchen_pending');
+        $this->travel(20)->days();
+        $this->placeOrder(['customer_id' => $customerId, 'items' => [$this->halfAndHalfItem()], 'payments' => [['method' => 'cash', 'amount' => 254]]])
+            ->assertCreated(); // gana 25 más, vencen 20 días después
+        $this->assertSame('40.00', DB::table('customers')->where('id', $customerId)->value('points_balance'));
+
+        // A los 31 días vencen los 15 que quedaban del primer pedido; los 25 nuevos siguen.
+        $this->travel(11)->days();
+        $this->artisan('pizzeria:vencer-puntos')->assertSuccessful();
+        $this->assertSame('25.00', DB::table('customers')->where('id', $customerId)->value('points_balance'));
+        $this->assertDatabaseHas('loyalty_movements', ['customer_id' => $customerId, 'type' => 'expire', 'points' => '-15.00', 'balance_after' => '25.00']);
+
+        // Volver a correrlo no vence de nuevo.
+        $this->artisan('pizzeria:vencer-puntos')->assertSuccessful();
+        $this->assertSame(1, DB::table('loyalty_movements')->where('customer_id', $customerId)->where('type', 'expire')->count());
+
+        $this->travel(30)->days();
+        $this->artisan('pizzeria:vencer-puntos')->assertSuccessful();
+        $this->assertSame('0.00', DB::table('customers')->where('id', $customerId)->value('points_balance'));
     }
 
-    public function test_pending_order_reserves_without_blocking_and_reports_physical_shortage(): void
+    public function test_discount_needs_permission_and_reason(): void
     {
-        $this->stock(100);
-
-        $pending = $this->order('pending_payment');
-
-        $this->assertSame(150, (int) $pending['stock_warnings'][0]['shortage']);
-        $this->assertDatabaseHas('stock_reservations', [
-            'order_id' => $pending['id'],
-            'ingredient_id' => $this->ingredient->id,
-            'quantity' => 250,
-        ]);
-        $this->assertEquals(100, $this->ingredient->batches()->sum('available_quantity'));
+        $this->placeOrder(['items' => [$this->halfAndHalfItem()], 'discount' => 20, 'discount_reason' => 'Cliente frecuente'])
+            ->assertStatus(403)->assertJsonPath('code', 'approval_required');
+        $this->placeOrder(['items' => [$this->halfAndHalfItem()], 'discount' => 20], 'administrador')
+            ->assertStatus(422)->assertJsonPath('code', 'reason_required');
+        $this->placeOrder(['items' => [$this->halfAndHalfItem()], 'discount' => 20, 'discount_reason' => 'Cliente frecuente'], 'administrador')
+            ->assertCreated()->assertJsonPath('total', '234.00');
     }
 
-    public function test_scheduled_order_waits_for_its_preparation_window(): void
+    public function test_courtesy_needs_admin(): void
     {
-        $this->stock(500);
-        $scheduledAt = now()->addHours(2)->startOfSecond();
-        $order = $this->postJson('/api/orders', [
-            'status' => 'confirmed',
-            'type' => 'pickup', 'contact_name' => 'Cliente local', 'contact_phone' => '5551234567',
-            'scheduled_at' => $scheduledAt->toIso8601String(),
-            'items' => [['product_variant_id' => $this->variant->id, 'quantity' => 1]],
-            'payments' => [['method' => 'cash', 'amount' => 200]],
-        ])->assertCreated()->json();
-
-        $this->postJson("/api/orders/{$order['id']}/send-to-kitchen")
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors('scheduled_at');
-        $this->assertSame(0, app(OrderService::class)->dispatchScheduled());
-
-        $this->travelTo($scheduledAt->copy()->subMinutes(30));
-        $this->assertSame(1, app(OrderService::class)->dispatchScheduled());
-        $this->assertDatabaseHas('orders', ['id' => $order['id'], 'status' => 'kitchen_pending']);
-        $this->travelBack();
+        $this->placeOrder(['items' => [$this->halfAndHalfItem()], 'courtesy' => true])->assertStatus(403);
+        $this->placeOrder(['items' => [$this->halfAndHalfItem()], 'courtesy' => true], 'administrador')
+            ->assertCreated()->assertJsonPath('payment_status', 'courtesy');
     }
 
-    public function test_order_creation_is_idempotent_for_network_retries(): void
+    public function test_scheduled_order_waits_for_kitchen(): void
     {
-        $payload = [
-            'status' => 'confirmed',
-            'type' => 'pickup', 'contact_name' => 'Cliente local', 'contact_phone' => '5551234567',
-            'items' => [['product_variant_id' => $this->variant->id, 'quantity' => 1]],
-            'payments' => [['method' => 'cash', 'amount' => 200]],
-        ];
-        $headers = ['Idempotency-Key' => 'checkout-retry-123'];
-        $first = $this->postJson('/api/orders', $payload, $headers)->assertCreated()->json();
-        $second = $this->postJson('/api/orders', $payload, $headers)->assertOk()->json();
+        $later = now('America/Mexico_City')->addHours(3)->format('Y-m-d H:i');
+        $id = $this->placeOrder(['scheduled_for' => $later, 'items' => [$this->halfAndHalfItem()]])->assertCreated()->json('id');
 
-        $this->assertSame($first['id'], $second['id']);
-        $this->assertDatabaseCount('orders', 1);
-        $this->assertDatabaseCount('order_items', 1);
-        $this->assertDatabaseCount('order_payments', 1);
+        $this->as('cocina')->getJson('/api/v2/kitchen/orders')->assertOk()->assertJsonCount(0, 'data');
+        $this->travel(155)->minutes(); // 3 h − 30 min de anticipación de cocina
+        $this->artisan('pizzeria:avisar-programados')->assertSuccessful();
+        $this->as('cocina')->getJson('/api/v2/kitchen/orders')->assertOk()->assertJsonPath('data.0.id', $id);
+
+        $this->placeOrder(['scheduled_for' => now('America/Mexico_City')->subHour()->format('Y-m-d H:i'), 'items' => [$this->halfAndHalfItem()]])
+            ->assertStatus(422)->assertJsonPath('code', 'invalid_schedule');
     }
 
-    public function test_cash_on_delivery_must_be_collected_before_delivery(): void
+    public function test_kitchen_cannot_take_orders_and_errors_are_in_spanish(): void
     {
-        $this->stock(500);
-        $order = $this->deliveryOrder(true);
+        $this->placeOrder(['items' => [$this->halfAndHalfItem()]], 'cocina')
+            ->assertForbidden()->assertJsonPath('message', 'No tienes permiso para hacer esto. Pide ayuda a un administrador.');
+        $this->placeOrder(['items' => []])->assertStatus(422)->assertJsonPath('errors.items.0', 'Agrega al menos un producto al pedido.');
+        $this->as('cajero')->getJson('/api/v2/orders/999999')->assertNotFound()->assertJsonPath('code', 'not_found');
+    }
 
-        $this->postJson("/api/orders/{$order['id']}/send-to-kitchen")->assertOk();
-
-        $this->actingAsRole('cocina');
-        foreach (['preparing', 'prepared', 'ready'] as $status) {
-            $this->postJson("/api/orders/{$order['id']}/status", ['status' => $status])->assertOk();
-        }
-
-        $this->actingAsRole('repartidor');
-        $this->postJson("/api/delivery/orders/{$order['id']}/payment-received", ['method' => 'cash'])
-            ->assertStatus(422);
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'on_way'])->assertOk();
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'delivered'])
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors('payments');
-
-        $this->postJson("/api/delivery/orders/{$order['id']}/payment-received", ['method' => 'cash'])
-            ->assertOk()
-            ->assertJsonPath('payment_received', true);
-        $this->postJson("/api/orders/{$order['id']}/status", ['status' => 'delivered'])
-            ->assertOk()
-            ->assertJsonPath('status', 'delivered');
-        $this->assertDatabaseHas('order_payments', ['order_id' => $order['id'], 'method' => 'cash', 'amount' => 200]);
+    public function test_price_comes_from_server_not_from_app(): void
+    {
+        $item = $this->halfAndHalfItem() + ['price' => 1, 'unit_price' => 1, 'line_total' => 1];
+        $this->placeOrder(['items' => [$item], 'total' => 1, 'subtotal' => 1])->assertCreated()->assertJsonPath('total', '254.00');
     }
 }

@@ -3,31 +3,26 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Combo extends Model
 {
-    protected $fillable = ['branch_id', 'name', 'price', 'image_data_uri', 'active', 'available_days'];
+    protected $table = 'combos';
+
+    protected $guarded = [];
 
     protected function casts(): array
     {
-        return ['price' => 'decimal:2', 'active' => 'boolean', 'available_days' => 'array'];
+        return [
+            'price' => 'decimal:2',
+            'starts_on' => 'date:Y-m-d',
+            'ends_on' => 'date:Y-m-d',
+            'active' => 'boolean',
+        ];
     }
 
-    /** Whether the combo is sold on the given day of the week (0 = Sunday). */
-    public function availableOn(int $dayOfWeek): bool
+    public function items(): HasMany
     {
-        return empty($this->available_days) || in_array($dayOfWeek, array_map('intval', $this->available_days), true);
-    }
-
-    /** Components available when creating a new order. */
-    public function items()
-    {
-        return $this->hasMany(ComboItem::class)->where('active', true);
-    }
-
-    /** Includes deactivated components so administrators can inspect history. */
-    public function allItems()
-    {
-        return $this->hasMany(ComboItem::class);
+        return $this->hasMany(ComboItem::class, 'combo_id');
     }
 }

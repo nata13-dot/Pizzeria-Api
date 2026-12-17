@@ -1,172 +1,185 @@
 <?php
 
-use App\Http\Controllers\Api\AdministrationController;
 use App\Http\Controllers\Api\AuthController;
-use App\Http\Controllers\Api\CashDayController;
+use App\Http\Controllers\Api\CashController;
 use App\Http\Controllers\Api\CatalogController;
-use App\Http\Controllers\Api\ComboController;
 use App\Http\Controllers\Api\CustomerController;
-use App\Http\Controllers\Api\DatabaseBackupController;
-use App\Http\Controllers\Api\IngredientController;
+use App\Http\Controllers\Api\DeviceController;
 use App\Http\Controllers\Api\InventoryController;
-use App\Http\Controllers\Api\ModifierController;
-use App\Http\Controllers\Api\NavigationController;
-use App\Http\Controllers\Api\DashboardController;
-use App\Http\Controllers\Api\OperationalSettingsController;
 use App\Http\Controllers\Api\OrderController;
-use App\Http\Controllers\Api\ProductConfigurationController;
-use App\Http\Controllers\Api\ProductController;
+use App\Http\Controllers\Api\PosController;
 use App\Http\Controllers\Api\ProductionController;
 use App\Http\Controllers\Api\PurchaseController;
 use App\Http\Controllers\Api\RecipeController;
 use App\Http\Controllers\Api\ReportController;
+use App\Http\Controllers\Api\SettingsController;
 use App\Http\Controllers\Api\UserController;
-use App\Http\Middleware\EnsureActiveUser;
 use Illuminate\Support\Facades\Route;
 
-Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
-Route::get('/order-documents/{d}/download', [AdministrationController::class, 'download'])->middleware('signed')->name('order-documents.download');
-Route::get('/database-backups/download', [DatabaseBackupController::class, 'download'])->middleware('signed')->name('database-backups.download');
+// Prefijo: /api/v2 (ver bootstrap/app.php)
 
-Route::middleware(['auth:sanctum', EnsureActiveUser::class])->group(function (): void {
-    Route::get('/me', [AuthController::class, 'me']);
-    Route::get('/navigation/badges', [NavigationController::class, 'badges']);
-    Route::get('/dashboard', [DashboardController::class, 'show']);
-    Route::post('/logout', [AuthController::class, 'logout']);
-    Route::get('/preferences', [UserController::class, 'preferences']);
-    Route::put('/preferences', [UserController::class, 'updatePreferences']);
-    Route::get('/operational-settings', OperationalSettingsController::class)->middleware('permission:pos.use');
-    Route::get('/catalogs/{catalog}', [CatalogController::class, 'index'])->middleware('permission:inventory.view');
-    Route::post('/catalogs/{catalog}', [CatalogController::class, 'store'])->middleware('permission:admin.only');
-    Route::put('/catalogs/{catalog}/{id}', [CatalogController::class, 'update'])->middleware('permission:admin.only');
-    Route::delete('/catalogs/{catalog}/{id}', [CatalogController::class, 'destroy'])->middleware('permission:admin.only');
-    Route::get('/ingredients', [IngredientController::class, 'index'])->middleware('permission:inventory.view');
-    Route::get('/ingredients/{ingredient}', [IngredientController::class, 'show'])->middleware('permission:inventory.view');
-    Route::post('/ingredients', [IngredientController::class, 'store'])->middleware('permission:admin.only');
-    Route::match(['put', 'patch'], '/ingredients/{ingredient}', [IngredientController::class, 'update'])->middleware('permission:admin.only');
-    Route::delete('/ingredients/{ingredient}', [IngredientController::class, 'destroy'])->middleware('permission:admin.only');
-    Route::post('/ingredients/{ingredient}/presentations', [IngredientController::class, 'presentation'])->middleware('permission:admin.only');
-    Route::put('/ingredients/{ingredient}/presentations/{presentation}', [IngredientController::class, 'updatePresentation'])->middleware('permission:admin.only');
-    Route::delete('/ingredients/{ingredient}/presentations/{presentation}', [IngredientController::class, 'destroyPresentation'])->middleware('permission:admin.only');
-    Route::get('/purchases', [PurchaseController::class, 'index'])->middleware('permission:purchases.manage');
-    Route::post('/purchases', [PurchaseController::class, 'store'])->middleware('permission:purchases.manage');
-    Route::get('/purchases/suggestions', [PurchaseController::class, 'suggestions'])->middleware('permission:purchases.manage');
-    Route::get('/purchases/{purchase}', [PurchaseController::class, 'show'])->middleware('permission:purchases.manage');
-    Route::get('/inventory/summary', [InventoryController::class, 'summary'])->middleware('permission:inventory.view');
-    Route::get('/inventory/items', [InventoryController::class, 'items'])->middleware('permission:inventory.view');
-    Route::get('/inventory/items/{ingredient}', [InventoryController::class, 'item'])->middleware('permission:inventory.view');
-    Route::get('/inventory/batches', [InventoryController::class, 'batches'])->middleware('permission:inventory.view');
-    Route::get('/inventory/movements', [InventoryController::class, 'movements'])->middleware('permission:inventory.view');
-    Route::get('/inventory/alerts', [InventoryController::class, 'alerts'])->middleware('permission:inventory.view');
-    Route::post('/inventory/adjustments', [InventoryController::class, 'adjust'])->middleware('permission:admin.only');
-    Route::get('/production-recipes', [ProductionController::class, 'recipes'])->middleware('permission:production.manage');
-    Route::get('/production-recipes/{recipe}', [ProductionController::class, 'showRecipe'])->middleware('permission:production.manage');
-    Route::post('/production-recipes', [ProductionController::class, 'storeRecipe'])->middleware('permission:admin.only');
-    Route::put('/production-recipes/{recipe}', [ProductionController::class, 'updateRecipe'])->middleware('permission:admin.only');
-    Route::get('/production-batches', [ProductionController::class, 'batches'])->middleware('permission:production.manage');
-    Route::post('/production-batches', [ProductionController::class, 'produce'])->middleware('permission:production.manage');
-    Route::get('/product-categories', [ProductController::class, 'categories'])->middleware('permission:pos.use');
-    Route::post('/product-categories', [ProductController::class, 'storeCategory'])->middleware('permission:admin.only');
-    Route::get('/product-categories/{category}', [ProductController::class, 'showCategory'])->middleware('permission:pos.use');
-    Route::match(['put', 'patch'], '/product-categories/{category}', [ProductController::class, 'updateCategory'])->middleware('permission:admin.only');
-    Route::delete('/product-categories/{category}', [ProductController::class, 'destroyCategory'])->middleware('permission:admin.only');
-    Route::get('/products/{product}/configuration', [ProductConfigurationController::class, 'show'])->middleware('permission:admin.only');
-    Route::put('/products/{product}/configuration', [ProductConfigurationController::class, 'update'])->middleware('permission:admin.only');
-    Route::get('/products/{product}/configuration/operation', [ProductConfigurationController::class, 'operation'])->middleware('permission:admin.only');
-    Route::get('/products', [ProductController::class, 'index'])->middleware('permission:pos.use');
-    Route::get('/pos/catalog', [ProductController::class, 'posCatalog'])->middleware('permission:pos.use');
-    Route::post('/products', [ProductController::class, 'store'])->middleware('permission:admin.only');
-    Route::get('/products/{product}', [ProductController::class, 'show'])->middleware('permission:pos.use');
-    Route::match(['put', 'patch'], '/products/{product}', [ProductController::class, 'update'])->middleware('permission:admin.only');
-    Route::delete('/products/{product}', [ProductController::class, 'destroy'])->middleware('permission:admin.only');
-    Route::post('/products/{product}/variants', [ProductController::class, 'storeVariant'])->middleware('permission:admin.only');
-    Route::match(['put', 'patch'], '/product-variants/{variant}', [ProductController::class, 'updateVariant'])->middleware('permission:admin.only');
-    Route::delete('/product-variants/{variant}', [ProductController::class, 'destroyVariant'])->middleware('permission:admin.only');
-    Route::post('/products/{product}/flavors', [ProductController::class, 'storeFlavor'])->middleware('permission:admin.only');
-    Route::match(['put', 'patch'], '/product-flavors/{flavor}', [ProductController::class, 'updateFlavor'])->middleware('permission:admin.only');
-    Route::delete('/product-flavors/{flavor}', [ProductController::class, 'destroyFlavor'])->middleware('permission:admin.only');
-    Route::get('/recipes', [RecipeController::class, 'index'])->middleware('permission:admin.only');
-    Route::get('/recipes/destinations', [RecipeController::class, 'destinations'])->middleware('permission:admin.only');
-    Route::get('/recipes/destinations/{variant}', [RecipeController::class, 'destination'])->middleware('permission:admin.only');
-    Route::post('/recipes', [RecipeController::class, 'store'])->middleware('permission:admin.only');
-    Route::post('/recipes/batch', [RecipeController::class, 'batch'])->middleware('permission:admin.only');
-    Route::post('/recipes/base-split', [RecipeController::class, 'baseSplit'])->middleware('permission:admin.only');
-    Route::get('/recipes/{recipe}', [RecipeController::class, 'show'])->middleware('permission:admin.only');
-    Route::match(['put', 'patch'], '/recipes/{recipe}', [RecipeController::class, 'update'])->middleware('permission:admin.only');
-    Route::delete('/recipes/{recipe}', [RecipeController::class, 'destroy'])->middleware('permission:admin.only');
-    Route::post('/recipes/{recipe}/clone', [RecipeController::class, 'cloneRecipe'])->middleware('permission:admin.only');
-    Route::post('/product-variants/{variant}/resolve', [RecipeController::class, 'resolve'])->middleware('permission:pos.use');
-    Route::get('/modifiers', [ModifierController::class, 'index'])->middleware('permission:pos.use');
-    Route::post('/modifiers', [ModifierController::class, 'store'])->middleware('permission:admin.only');
-    Route::get('/modifiers/{modifier}', [ModifierController::class, 'show'])->middleware('permission:pos.use');
-    Route::match(['put', 'patch'], '/modifiers/{modifier}', [ModifierController::class, 'update'])->middleware('permission:admin.only');
-    Route::delete('/modifiers/{modifier}', [ModifierController::class, 'destroy'])->middleware('permission:admin.only');
-    Route::post('/product-variants/{variant}/modifiers', [ModifierController::class, 'attach'])->middleware('permission:admin.only');
-    Route::delete('/product-variants/{variant}/modifiers/{modifier}', [ModifierController::class, 'detach'])->middleware('permission:admin.only');
-    Route::get('/combos', [ComboController::class, 'index'])->middleware('permission:pos.use');
-    Route::post('/combos', [ComboController::class, 'store'])->middleware('permission:admin.only');
-    Route::get('/combos/{combo}', [ComboController::class, 'show'])->middleware('permission:pos.use');
-    Route::match(['put', 'patch'], '/combos/{combo}', [ComboController::class, 'update'])->middleware('permission:admin.only');
-    Route::delete('/combos/{combo}', [ComboController::class, 'destroy'])->middleware('permission:admin.only');
-    Route::get('/orders', [OrderController::class, 'index'])->middleware('permission:orders.view');
-    Route::post('/orders', [OrderController::class, 'store'])->middleware('permission:pos.use');
-    Route::get('/pos/customers', [CustomerController::class, 'posLookup'])->middleware('permission:pos.use');
-    Route::get('/pos/customers/{customer}', [CustomerController::class, 'posCustomer'])->middleware('permission:pos.use');
-    Route::get('/orders/operation', [OrderController::class, 'operation'])->middleware('permission:pos.use');
-    Route::get('/orders/{order}', [OrderController::class, 'show'])->middleware('permission:orders.view');
-    Route::post('/orders/{order}/confirm', [OrderController::class, 'confirm'])->middleware('permission:pos.use');
-    Route::post('/orders/{order}/send-to-kitchen', [OrderController::class, 'kitchen'])->middleware('permission:pos.use');
-    Route::post('/orders/{order}/status', [OrderController::class, 'status'])->middleware('permission:pos.use,kitchen.use,delivery.use');
-    Route::post('/orders/{order}/cancel', [OrderController::class, 'cancel'])->middleware('permission:pos.use');
-    Route::get('/kitchen/orders', [OrderController::class, 'kitchenOrders'])->middleware('permission:kitchen.use');
-    Route::get('/delivery/orders', [OrderController::class, 'deliveryOrders'])->middleware('permission:delivery.use');
-    Route::post('/delivery/orders/{order}/payment-received', [OrderController::class, 'paymentReceived'])->middleware('permission:delivery.use');
-    Route::get('/customers', [CustomerController::class, 'index'])->middleware('permission:customers.manage');
-    Route::post('/customers', [CustomerController::class, 'store'])->middleware('permission:customers.manage');
-    Route::get('/customers/{c}', [CustomerController::class, 'show'])->middleware('permission:customers.manage');
-    Route::put('/customers/{c}', [CustomerController::class, 'update'])->middleware('permission:customers.manage');
-    Route::post('/customers/{c}/addresses', [CustomerController::class, 'address'])->middleware('permission:customers.manage');
-    Route::put('/customers/{c}/addresses/{a}', [CustomerController::class, 'updateAddress'])->middleware('permission:customers.manage');
-    Route::delete('/customers/{c}/addresses/{a}', [CustomerController::class, 'destroyAddress'])->middleware('permission:customers.manage');
-    Route::get('/customers/{c}/orders', [CustomerController::class, 'orders'])->middleware('permission:customers.manage');
-    Route::get('/customers/{c}/loyalty', [CustomerController::class, 'loyalty'])->middleware('permission:customers.manage');
-    Route::get('/loyalty-rules', [CustomerController::class, 'rules'])->middleware('permission:customers.manage');
-    Route::post('/loyalty-rules', [CustomerController::class, 'storeRule'])->middleware('permission:admin.only');
-    Route::put('/loyalty-rules/{rule}', [CustomerController::class, 'updateRule'])->middleware('permission:admin.only');
-    Route::delete('/loyalty-rules/{rule}', [CustomerController::class, 'destroyRule'])->middleware('permission:admin.only');
-    Route::post('/customers/{c}/redeem-points', [CustomerController::class, 'redeem'])->middleware('permission:customers.manage');
-    Route::post('/customers/{c}/adjust-points', [CustomerController::class, 'adjustPoints'])->middleware('permission:admin.only');
-    Route::get('/business-profile', [AdministrationController::class, 'profile'])->middleware('permission:admin.only');
-    Route::put('/business-profile', [AdministrationController::class, 'updateProfile'])->middleware('permission:admin.only');
-    Route::get('/settings', [AdministrationController::class, 'settings'])->middleware('permission:admin.only');
-    Route::put('/settings', [AdministrationController::class, 'updateSettings'])->middleware('permission:admin.only');
-    Route::post('/database-backups', [DatabaseBackupController::class, 'create'])->middleware('permission:admin.only');
-    Route::post('/orders/{o}/generate-document', [AdministrationController::class, 'document'])->middleware('permission:documents.generate');
-    Route::get('/cash-days', [CashDayController::class, 'index'])->middleware('permission:cash.manage');
-    Route::get('/cash-days/current', [CashDayController::class, 'current'])->middleware('permission:cash.manage');
-    Route::get('/cash-days/{day}', [CashDayController::class, 'show'])->middleware('permission:cash.manage');
-    Route::post('/cash-days/open', [CashDayController::class, 'open'])->middleware('permission:cash.manage');
-    Route::post('/cash-days/{day}/movements', [CashDayController::class, 'storeMovement'])->middleware('permission:cash.manage');
-    Route::post('/cash-days/{day}/close', [CashDayController::class, 'close'])->middleware('permission:cash.manage');
-    Route::get('/reports/cash-day', [AdministrationController::class, 'cashReport'])->middleware('permission:cash.manage');
-    Route::post('/reports/daily', [AdministrationController::class, 'daily'])->middleware('permission:admin.only');
-    Route::get('/reports/sales', [ReportController::class, 'sales'])->middleware('permission:admin.only');
-    Route::get('/reports/products', [ReportController::class, 'products'])->middleware('permission:admin.only');
-    Route::get('/reports/inventory', [ReportController::class, 'inventory'])->middleware('permission:admin.only');
-    Route::get('/reports/purchases', [ReportController::class, 'purchases'])->middleware('permission:admin.only');
-    Route::get('/reports/customers', [ReportController::class, 'customers'])->middleware('permission:admin.only');
-    Route::get('/reports/profit', [ReportController::class, 'profit'])->middleware('permission:admin.only');
-    Route::get('/reports/times', [ReportController::class, 'times'])->middleware('permission:admin.only');
-    Route::get('/audit-logs', [AdministrationController::class, 'audits'])->middleware('permission:admin.only');
-    Route::get('/users', [UserController::class, 'index'])->middleware('permission:admin.only');
-    Route::post('/users', [UserController::class, 'store'])->middleware('permission:admin.only');
-    Route::put('/users/{user}', [UserController::class, 'update'])->middleware('permission:admin.only');
-    Route::delete('/users/{user}', [UserController::class, 'destroy'])->middleware('permission:admin.only');
-    Route::put('/users/{user}/roles', [UserController::class, 'assignRole'])->middleware('permission:admin.only');
-    Route::get('/roles', [UserController::class, 'roles'])->middleware('permission:admin.only');
-    Route::put('/roles/{role}', [UserController::class, 'updateRole'])->middleware('permission:admin.only');
-    Route::get('/permissions', [UserController::class, 'permissions'])->middleware('permission:admin.only');
-    Route::post('/register-device', [UserController::class, 'device']);
-    Route::get('/notifications', [UserController::class, 'notifications']);
-    Route::post('/notifications/{id}/read', [UserController::class, 'read']);
+Route::post('auth/login', [AuthController::class, 'login'])->middleware('throttle:login');
+
+Route::middleware(['auth:sanctum', 'active'])->group(function (): void {
+    // Mi cuenta
+    Route::get('me', [AuthController::class, 'me']);
+    Route::put('me/password', [AuthController::class, 'changePassword']);
+    Route::put('me/preferences', [AuthController::class, 'updatePreferences']);
+    Route::post('auth/logout', [AuthController::class, 'logout']);
+
+    // Dispositivos y avisos
+    Route::get('devices', [DeviceController::class, 'index']);
+    Route::post('devices', [DeviceController::class, 'store']);
+    Route::put('devices/{device}', [DeviceController::class, 'update']);
+    Route::delete('devices/{device}', [DeviceController::class, 'destroy']);
+    Route::post('devices/{device}/test', [DeviceController::class, 'test'])->middleware('throttle:6,1');
+    Route::get('notifications', [DeviceController::class, 'notifications']);
+    Route::post('notifications/read', [DeviceController::class, 'markRead']);
+
+    // Punto de venta
+    Route::middleware('permission:pos.sell')->group(function (): void {
+        Route::get('pos/catalog', [PosController::class, 'catalog']);
+        Route::get('pos/customers', [PosController::class, 'customers']);
+        Route::post('orders', [OrderController::class, 'store']);
+        Route::post('orders/{order}/payments', [OrderController::class, 'pay']);
+    });
+
+    // Pedidos
+    Route::get('orders', [OrderController::class, 'index'])->middleware('permission:orders.view,pos.sell');
+    Route::get('orders/{order}', [OrderController::class, 'show'])->middleware('permission:orders.view,pos.sell,kitchen.use,delivery.use');
+    Route::get('orders/{order}/receipt', [OrderController::class, 'receipt'])->middleware('permission:orders.view,pos.sell,kitchen.use,delivery.use');
+    Route::get('business/logo', [SettingsController::class, 'logo'])->middleware('permission:orders.view,pos.sell,kitchen.use,delivery.use');
+    Route::post('orders/{order}/status', [OrderController::class, 'status'])->middleware('permission:pos.sell,kitchen.use,delivery.use');
+    Route::post('orders/{order}/cancel', [OrderController::class, 'cancel'])->middleware('permission:pos.sell,orders.cancel');
+    Route::put('orders/{order}/driver', [OrderController::class, 'assignDriver'])->middleware('permission:delivery.assign');
+    Route::get('kitchen/orders', [OrderController::class, 'kitchen'])->middleware('permission:kitchen.use');
+    Route::get('delivery/orders', [OrderController::class, 'delivery'])->middleware('permission:delivery.use,delivery.assign');
+
+    // Caja
+    Route::middleware('permission:cash.operate')->group(function (): void {
+        Route::get('cash/current', [CashController::class, 'current']);
+        Route::post('cash/open', [CashController::class, 'open']);
+        Route::post('cash/{session}/close', [CashController::class, 'close']);
+        Route::post('cash/movements', [CashController::class, 'storeMovement']);
+        Route::delete('cash/movements/{movement}', [CashController::class, 'voidMovement']);
+    });
+    Route::get('cash/sessions', [CashController::class, 'history'])->middleware('permission:cash.history');
+    Route::get('cash/sessions/{session}', [CashController::class, 'show'])->middleware('permission:cash.history,cash.operate');
+
+    // Clientes
+    Route::middleware('permission:customers.manage')->group(function (): void {
+        Route::get('customers', [CustomerController::class, 'index']);
+        Route::post('customers', [CustomerController::class, 'store']);
+        Route::get('customers/{customer}', [CustomerController::class, 'show']);
+        Route::put('customers/{customer}', [CustomerController::class, 'update']);
+        Route::post('customers/{customer}/addresses', [CustomerController::class, 'storeAddress']);
+        Route::put('customers/{customer}/addresses/{address}', [CustomerController::class, 'updateAddress']);
+        Route::get('customers/{customer}/loyalty', [CustomerController::class, 'loyalty']);
+    });
+    Route::post('customers/{customer}/loyalty', [CustomerController::class, 'adjustPoints'])->middleware('permission:loyalty.adjust');
+
+    // Catálogo
+    Route::middleware('permission:catalog.manage')->group(function (): void {
+        Route::get('product-categories', [CatalogController::class, 'categories']);
+        Route::post('product-categories', [CatalogController::class, 'storeCategory']);
+        Route::put('product-categories/{category}', [CatalogController::class, 'updateCategory']);
+        Route::get('products', [CatalogController::class, 'products']);
+        Route::post('products', [CatalogController::class, 'storeProduct']);
+        Route::get('products/{product}', [CatalogController::class, 'product']);
+        Route::put('products/{product}', [CatalogController::class, 'updateProduct']);
+        Route::post('products/{product}/image', [CatalogController::class, 'uploadProductImage']);
+        Route::delete('products/{product}/image', [CatalogController::class, 'removeProductImage']);
+        Route::post('products/{product}/sizes', [CatalogController::class, 'storeSize']);
+        Route::put('sizes/{size}', [CatalogController::class, 'updateSize']);
+        Route::put('sizes/{size}/extras', [CatalogController::class, 'syncSizeExtras']);
+        Route::post('products/{product}/flavors', [CatalogController::class, 'storeFlavor']);
+        Route::put('flavors/{flavor}', [CatalogController::class, 'updateFlavor']);
+        Route::post('flavors/{flavor}/image', [CatalogController::class, 'uploadFlavorImage']);
+        Route::delete('flavors/{flavor}/image', [CatalogController::class, 'removeFlavorImage']);
+        Route::get('extras', [CatalogController::class, 'extras']);
+        Route::post('extras', [CatalogController::class, 'storeExtra']);
+        Route::put('extras/{extra}', [CatalogController::class, 'updateExtra']);
+        Route::get('combos', [CatalogController::class, 'combos']);
+        Route::post('combos', [CatalogController::class, 'storeCombo']);
+        Route::put('combos/{combo}', [CatalogController::class, 'updateCombo']);
+        Route::post('combos/{combo}/image', [CatalogController::class, 'uploadComboImage']);
+        Route::delete('combos/{combo}/image', [CatalogController::class, 'removeComboImage']);
+    });
+
+    // Recetas
+    Route::middleware('permission:recipes.manage')->group(function (): void {
+        Route::get('recipes', [RecipeController::class, 'status']);
+        Route::get('recipes/products/{product}', [RecipeController::class, 'show']);
+        Route::put('recipes/sizes/{size}/base', [RecipeController::class, 'updateBase']);
+        Route::put('recipes/flavors/{flavor}/sizes/{size}', [RecipeController::class, 'updateFlavor']);
+        Route::put('recipes/size-extras/{sizeExtra}', [RecipeController::class, 'updateExtra']);
+        Route::post('recipes/products/{product}/copy', [RecipeController::class, 'copy']);
+    });
+
+    // Inventario
+    Route::middleware('permission:inventory.view')->group(function (): void {
+        Route::get('inventory', [InventoryController::class, 'overview']);
+        Route::get('inventory/movements', [InventoryController::class, 'movements']);
+        Route::get('inventory/ingredients/{ingredient}/batches', [InventoryController::class, 'batches']);
+    });
+    Route::post('inventory/adjustments', [InventoryController::class, 'adjust'])->middleware('permission:inventory.adjust');
+    Route::get('ingredients', [InventoryController::class, 'ingredients'])->middleware('permission:inventory.view,recipes.manage,purchases.manage,production.manage');
+    Route::get('ingredient-categories', [InventoryController::class, 'categories'])->middleware('permission:inventory.view,recipes.manage,purchases.manage');
+    Route::middleware('permission:ingredients.manage')->group(function (): void {
+        Route::post('ingredients', [InventoryController::class, 'storeIngredient']);
+        Route::put('ingredients/{ingredient}', [InventoryController::class, 'updateIngredient']);
+        Route::post('ingredients/{ingredient}/presentations', [InventoryController::class, 'storePresentation']);
+        Route::put('presentations/{presentation}', [InventoryController::class, 'updatePresentation']);
+        Route::post('ingredient-categories', [InventoryController::class, 'storeCategory']);
+        Route::put('ingredient-categories/{category}', [InventoryController::class, 'updateCategory']);
+    });
+
+    // Compras y proveedores
+    Route::middleware('permission:purchases.manage')->group(function (): void {
+        Route::get('purchases', [PurchaseController::class, 'index']);
+        Route::get('purchases/suggestions', [PurchaseController::class, 'suggestions']);
+        Route::post('purchases', [PurchaseController::class, 'store']);
+        Route::get('purchases/{purchase}', [PurchaseController::class, 'show']);
+        Route::post('purchases/{purchase}/cancel', [PurchaseController::class, 'cancel']);
+        Route::get('suppliers', [InventoryController::class, 'suppliers']);
+        Route::post('suppliers', [InventoryController::class, 'storeSupplier']);
+        Route::put('suppliers/{supplier}', [InventoryController::class, 'updateSupplier']);
+    });
+
+    // Producción
+    Route::middleware('permission:production.manage')->group(function (): void {
+        Route::get('production/recipes', [ProductionController::class, 'recipes']);
+        Route::post('production/recipes', [ProductionController::class, 'storeRecipe']);
+        Route::put('production/recipes/{recipe}', [ProductionController::class, 'updateRecipe']);
+        Route::post('production/batches', [ProductionController::class, 'produce']);
+        Route::get('production/batches', [ProductionController::class, 'history']);
+    });
+
+    // Reportes
+    Route::middleware('permission:reports.view')->group(function (): void {
+        Route::get('dashboard', [ReportController::class, 'dashboard']);
+        Route::get('reports/sales', [ReportController::class, 'sales']);
+        Route::get('audit', [ReportController::class, 'audit']);
+    });
+
+    // Usuarios y puestos
+    Route::middleware('permission:users.manage')->group(function (): void {
+        Route::get('users', [UserController::class, 'index']);
+        Route::post('users', [UserController::class, 'store']);
+        Route::put('users/{user}', [UserController::class, 'update']);
+        Route::post('users/{user}/reset-password', [UserController::class, 'resetPassword']);
+        Route::get('roles', [UserController::class, 'roles']);
+        Route::post('roles', [UserController::class, 'storeRole']);
+        Route::put('roles/{role}', [UserController::class, 'updateRole']);
+    });
+
+    // Configuración
+    Route::get('delivery-zones', [SettingsController::class, 'zones'])->middleware('permission:settings.manage,customers.manage,pos.sell');
+    Route::middleware('permission:settings.manage')->group(function (): void {
+        Route::get('settings', [SettingsController::class, 'show']);
+        Route::put('settings', [SettingsController::class, 'update']);
+        Route::post('settings/profile', [SettingsController::class, 'updateProfile']);
+        Route::post('delivery-zones', [SettingsController::class, 'storeZone']);
+        Route::put('delivery-zones/{zone}', [SettingsController::class, 'updateZone']);
+    });
 });

@@ -2,68 +2,66 @@
 
 namespace App\Models;
 
-// use Illuminate\Contracts\Auth\MustVerifyEmail;
-use Database\Factories\UserFactory;
-use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Foundation\Auth\User as Authenticatable;
-use Illuminate\Notifications\Notifiable;
 use Laravel\Sanctum\HasApiTokens;
 
 class User extends Authenticatable
 {
-    /** @use HasFactory<UserFactory> */
-    use HasApiTokens, HasFactory, Notifiable;
+    use HasApiTokens;
 
-    /** @var list<string> */
-    protected $fillable = [
-        'name',
-        'username',
-        'email',
-        'password',
-        'role_id',
-        'branch_id',
-        'active',
-        'system_font_size',
-        'receipt_font_size',
-    ];
+    protected $guarded = [];
 
-    /** @var list<string> */
-    protected $hidden = [
-        'password',
-        'remember_token',
-    ];
+    protected $hidden = ['password', 'remember_token'];
 
-    public function role()
+    /** @var list<string>|null */
+    private ?array $permissionSlugs = null;
+
+    protected function casts(): array
+    {
+        return [
+            'password' => 'hashed',
+            'must_change_password' => 'boolean',
+            'active' => 'boolean',
+            'preferences' => 'array',
+            'last_login_at' => 'datetime',
+        ];
+    }
+
+    public function role(): BelongsTo
     {
         return $this->belongsTo(Role::class);
     }
 
-    public function branch()
+    public function branch(): BelongsTo
     {
         return $this->belongsTo(Branch::class);
     }
 
-    public function devices()
+    public function devices(): HasMany
     {
-        return $this->hasMany(UserDevice::class);
+        return $this->hasMany(Device::class);
     }
 
-    public function hasPermission(string $permission): bool
+    /** @return list<string> */
+    public function permissionSlugs(): array
     {
-        return $this->role?->slug === 'administrador' || (bool) $this->role?->permissions()->where('slug', $permission)->exists();
+        return $this->permissionSlugs ??= Permission::query()
+            ->join('role_permission', 'role_permission.permission_id', '=', 'permissions.id')
+            ->where('role_permission.role_id', $this->role_id)
+            ->orderBy('permissions.slug')
+            ->pluck('permissions.slug')
+            ->all();
     }
 
-    /**
-     * Get the attributes that should be cast.
-     *
-     * @return array<string, string>
-     */
-    protected function casts(): array
+    public function hasPermission(string $slug): bool
     {
-        return [
-            'email_verified_at' => 'datetime',
-            'password' => 'hashed',
-            'active' => 'boolean',
-        ];
+        return in_array($slug, $this->permissionSlugs(), true);
+    }
+
+    public function forgetPermissions(): void
+    {
+        $this->permissionSlugs = null;
     }
 }

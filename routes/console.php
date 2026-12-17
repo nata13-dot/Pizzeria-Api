@@ -1,12 +1,9 @@
 <?php
 
-use Illuminate\Foundation\Inspiring;
-use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schedule;
 
-Artisan::command('inspire', function () {
-    $this->comment(Inspiring::quote());
-})->purpose('Display an inspiring quote');
-
-Schedule::command('pizzeria:daily-operations')->everyFiveMinutes()->withoutOverlapping();
-Schedule::command('pizzeria:backup')->dailyAt('02:00')->withoutOverlapping();
+// Requiere en el servidor:  * * * * * cd /ruta/api && php artisan schedule:run >> /dev/null 2>&1
+Schedule::command('pizzeria:avisar-programados')->everyMinute()->withoutOverlapping();
+Schedule::command('pizzeria:revisar-inventario')->hourly()->withoutOverlapping();
+Schedule::command('pizzeria:vencer-puntos')->dailyAt('03:30')->withoutOverlapping();
+Schedule::command('sanctum:prune-expired --hours=24')->daily();

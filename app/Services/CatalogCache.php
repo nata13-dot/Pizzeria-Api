@@ -2,45 +2,23 @@
 
 namespace App\Services;
 
-use Closure;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
 
+/** Versión del catálogo: cambia con cada edición para invalidar el catálogo del POS. */
 class CatalogCache
 {
-    public function remember(int $branchId, string $resource, Closure $load): array
+    public function version(): int
     {
-        // Never publish uncommitted data to other requests.
-        if (! config('performance.catalog_cache_enabled') || DB::transactionLevel() > 0) {
-            return $load();
-        }
-
-        $store = Cache::store(config('performance.catalog_cache_store'));
-        $version = $store->get('catalog:version', 'initial');
-        // Fixed keys keep file-cache usage bounded across repeated edits.
-        $key = "catalog:v1:{$branchId}:{$resource}";
-        $entry = $store->get($key);
-        if (is_array($entry) && ($entry['version'] ?? null) === $version) {
-            return $entry['data'];
-        }
-
-        $data = $load();
-        if ($store->get('catalog:version', 'initial') === $version) {
-            $store->put($key, ['version' => $version, 'data' => $data],
-                max(1, (int) config('performance.catalog_cache_ttl', 300)));
-        }
-
-        return $data;
+        return (int) Cache::rememberForever('catalog:version', fn () => 1);
     }
 
-    public function invalidate(): void
+    public function bump(): void
     {
-        if (! config('performance.catalog_cache_enabled')) {
-            return;
-        }
+        Cache::forever('catalog:version', $this->version() + 1);
+    }
 
-        Cache::store(config('performance.catalog_cache_store'))
-            ->forever('catalog:version', (string) Str::uuid());
+    public function remember(string $key, \Closure $callback): mixed
+    {
+        return Cache::remember("catalog:{$this->version()}:{$key}", now()->addHours(12), $callback);
     }
 }

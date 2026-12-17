@@ -6,15 +6,16 @@ use Illuminate\Database\Eloquent\Model;
 
 class OrderItemFlavor extends Model
 {
-    protected $fillable = ['order_item_id', 'product_flavor_id', 'ratio'];
+    protected $table = 'order_item_flavors';
 
-    public function orderItem()
-    {
-        return $this->belongsTo(OrderItem::class);
-    }
+    protected $guarded = [];
 
-    public function flavor()
+    public $timestamps = false;
+
+    protected function casts(): array
     {
-        return $this->belongsTo(ProductFlavor::class, 'product_flavor_id');
+        return [
+            'fraction' => 'decimal:4',
+        ];
     }
 }

@@ -3,38 +3,37 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class OrderItem extends Model
 {
-    protected $fillable = ['order_id', 'product_variant_id', 'combo_id', 'name', 'quantity', 'unit_price', 'total', 'notes'];
+    protected $table = 'order_items';
 
-    public function order()
+    protected $guarded = [];
+
+    protected function casts(): array
     {
-        return $this->belongsTo(Order::class);
+        return [
+            'unit_price' => 'decimal:2',
+            'half_and_half_price' => 'decimal:2',
+            'extra_flavors_price' => 'decimal:2',
+            'extras_price' => 'decimal:2',
+            'line_total' => 'decimal:2',
+        ];
     }
 
-    public function variant()
+    public function flavors(): HasMany
     {
-        return $this->belongsTo(ProductVariant::class, 'product_variant_id');
+        return $this->hasMany(OrderItemFlavor::class, 'order_item_id');
     }
 
-    public function flavors()
+    public function extras(): HasMany
     {
-        return $this->hasMany(OrderItemFlavor::class);
+        return $this->hasMany(OrderItemExtra::class, 'order_item_id');
     }
 
-    public function modifiers()
+    public function parts(): HasMany
     {
-        return $this->hasMany(OrderItemModifier::class);
-    }
-
-    public function ingredients()
-    {
-        return $this->hasMany(OrderItemIngredient::class);
-    }
-
-    public function components()
-    {
-        return $this->hasMany(OrderItemComponent::class);
+        return $this->hasMany(OrderItem::class, 'parent_item_id');
     }
 }

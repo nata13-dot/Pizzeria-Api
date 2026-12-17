@@ -2,236 +2,188 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Exceptions\BusinessRuleException;
 use App\Http\Controllers\Controller;
-use App\Models\AuditLog;
-use App\Models\Branch;
 use App\Models\Permission;
 use App\Models\Role;
 use App\Models\User;
-use App\Models\UserDevice;
+use App\Services\Audit;
+use App\Services\Notifier;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
 class UserController extends Controller
 {
-    public function index(Request $request)
+    public function __construct(private readonly Audit $audit) {}
+
+    public function index(Request $request): JsonResponse
     {
-        return User::with(['role', 'branch'])->where('branch_id', $request->user()->branch_id)->orderBy('id')->paginate(30);
+        $users = User::query()->with('role:id,name,slug')
+            ->where('branch_id', $request->user()->branch_id)
+            ->when($request->filled('search'), fn ($q) => $q->where(fn ($w) => $w
+                ->where('name', 'like', '%'.$request->string('search').'%')
+                ->orWhere('username', 'like', '%'.$request->string('search').'%')))
+            ->when($request->has('active'), fn ($q) => $q->where('active', $request->boolean('active')))
+            ->orderByDesc('active')->orderBy('name')
+            ->paginate($this->perPage($request));
+
+        return response()->json($users);
     }
 
-    public function store(Request $request)
+    public function store(Request $request): JsonResponse
     {
-        $data = $this->data($request);
-        $data['branch_id'] = $request->user()->branch_id;
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:120'],
+            'username' => ['required', 'string', 'min:3', 'max:50', 'regex:/^[a-z0-9._-]+$/i', Rule::unique('users', 'username')],
+            'role_id' => ['required', 'integer', 'exists:roles,id'],
+        ], ['username.regex' => 'El usuario solo puede tener letras, números, punto, guion y guion bajo (sin espacios).']);
 
-        return response()->json(User::create($data)->load(['role', 'branch']), 201);
+        $temporary = $this->temporaryPassword();
+        $user = User::query()->create([
+            'branch_id' => $request->user()->branch_id,
+            'role_id' => $data['role_id'],
+            'name' => trim($data['name']),
+            'username' => mb_strtolower($data['username']),
+            'password' => $temporary,
+            'must_change_password' => true,
+        ]);
+        $this->audit->log($request->user(), 'user.created', 'user', $user->id, null, ['username' => $user->username, 'role_id' => $user->role_id]);
+
+        return response()->json([
+            'user' => $user->load('role:id,name,slug'),
+            'temporary_password' => $temporary,
+            'message' => "Entrégale a {$user->name} su usuario y esta contraseña temporal. La cambiará al entrar por primera vez.",
+        ], 201);
     }
 
-    public function update(Request $request, User $user)
+    public function update(Request $request, User $user): JsonResponse
     {
-        $data = $this->data($request, true, $user);
-        $user = DB::transaction(function () use ($request, $user, $data): User {
-            Branch::query()->whereKey($request->user()->branch_id)->lockForUpdate()->firstOrFail();
-            $user = User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
-            $this->own($request, $user);
-            $this->guardAdministrativeAccess($request, $user, $data);
-
-            $deactivating = array_key_exists('active', $data) && ! (bool) $data['active'];
-            $user->update($data);
-            if ($deactivating) {
-                $user->tokens()->delete();
-            }
-
-            return $user->fresh();
-        });
-
-        return $user->load('role');
-    }
-
-    public function destroy(Request $request, User $user)
-    {
-        DB::transaction(function () use ($request, $user): void {
-            Branch::query()->whereKey($request->user()->branch_id)->lockForUpdate()->firstOrFail();
-            $user = User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
-            $this->own($request, $user);
-            $this->guardAdministrativeAccess($request, $user, ['active' => false]);
-            $user->update(['active' => false]);
+        $this->sameBranch($request, $user);
+        $data = $request->validate([
+            'name' => ['sometimes', 'string', 'max:120'],
+            'role_id' => ['sometimes', 'integer', 'exists:roles,id'],
+            'active' => ['sometimes', 'boolean'],
+        ]);
+        if ($user->id === $request->user()->id && (($data['active'] ?? true) === false || (isset($data['role_id']) && $data['role_id'] !== $user->role_id))) {
+            throw new BusinessRuleException('No puedes desactivarte ni cambiar tu propio puesto. Pide a otro administrador que lo haga.', 'self_change', 422);
+        }
+        $old = $user->only(['name', 'role_id', 'active']);
+        $user->update($data);
+        if (($data['active'] ?? true) === false) {
             $user->tokens()->delete();
+            $user->devices()->update(['active' => false]);
+        }
+        $this->audit->log($request->user(), 'user.updated', 'user', $user->id, $old, $data);
+
+        return response()->json($user->load('role:id,name,slug'));
+    }
+
+    public function resetPassword(Request $request, User $user): JsonResponse
+    {
+        $this->sameBranch($request, $user);
+        $temporary = $this->temporaryPassword();
+        $user->forceFill(['password' => $temporary, 'must_change_password' => true])->save();
+        $user->tokens()->delete();
+        $this->audit->log($request->user(), 'user.password_reset', 'user', $user->id);
+
+        return response()->json([
+            'temporary_password' => $temporary,
+            'message' => "Entrégale a {$user->name} esta contraseña temporal. Se cerró su sesión en todos sus dispositivos.",
+        ]);
+    }
+
+    public function roles(): JsonResponse
+    {
+        $roles = Role::query()->with('permissions:id,slug')->withCount('users')->orderBy('id')->get()
+            ->map(fn (Role $r) => [
+                'id' => $r->id, 'slug' => $r->slug, 'name' => $r->name, 'description' => $r->description,
+                'home_module' => $r->home_module, 'is_system' => $r->is_system, 'users_count' => $r->users_count,
+                'permissions' => $r->permissions->pluck('slug'),
+                'notification_events' => DB::table('role_notification_events')->where('role_id', $r->id)->pluck('event'),
+            ]);
+
+        return response()->json([
+            'roles' => $roles,
+            'permissions' => Permission::query()->orderBy('module')->orderBy('id')->get(['slug', 'module', 'name']),
+            'notification_events' => collect(Notifier::EVENTS)->map(fn ($label, $event) => ['event' => $event, 'label' => $label])->values(),
+        ]);
+    }
+
+    public function storeRole(Request $request): JsonResponse
+    {
+        $data = $this->validateRole($request, null);
+        $role = DB::transaction(function () use ($data): Role {
+            $role = Role::query()->create([
+                'slug' => Str::slug($data['name']).'-'.Str::lower(Str::random(4)),
+                'name' => $data['name'], 'description' => $data['description'] ?? null,
+                'home_module' => $data['home_module'] ?? 'pos',
+            ]);
+            $this->syncRole($role, $data);
+
+            return $role;
         });
+        $this->audit->log($request->user(), 'role.created', 'role', $role->id, null, $data);
 
-        return response()->noContent();
+        return response()->json($role, 201);
     }
 
-    public function assignRole(Request $request, User $user)
+    public function updateRole(Request $request, Role $role): JsonResponse
     {
-        $request->merge(['role_id' => $request->input('role_id')]);
-
-        return $this->update($request, $user);
-    }
-
-    public function roles()
-    {
-        return Role::with('permissions')->get();
-    }
-
-    public function permissions()
-    {
-        return Permission::query()->orderBy('name')->get();
-    }
-
-    public function updateRole(Request $request, Role $role)
-    {
-        $systemAdminEmail = mb_strtolower(trim((string) config('services.system_admin_email')));
-        abort_if(
-            ! (
-                ($systemAdminEmail !== '' && mb_strtolower((string) $request->user()->email) === $systemAdminEmail)
-                || (Branch::query()->count() === 1 && $request->user()->role?->slug === 'administrador')
-            ),
-            403,
-            'Solo el administrador del sistema puede editar los roles globales.',
-        );
-
-        $data = $request->validate([
-            'name' => 'sometimes|required|string|max:100',
-            'description' => 'sometimes|nullable|string|max:500',
-            'permission_ids' => 'required|array',
-            'permission_ids.*' => 'integer|distinct|exists:permissions,id',
-        ]);
-
-        // El administrador es un superusuario del sistema. Su acceso total no
-        // puede reducirse accidentalmente desde el editor de roles.
-        if ($role->slug === 'administrador') {
-            $data['permission_ids'] = Permission::query()->pluck('id')->all();
+        $data = $this->validateRole($request, $role);
+        if ($role->slug === 'administrador' && isset($data['permissions']) && ! in_array('users.manage', $data['permissions'], true)) {
+            throw new BusinessRuleException('El puesto Administrador debe conservar "Usuarios y permisos" para que nadie se quede sin acceso.', 'admin_lockout', 422, [], 'permissions');
         }
-
-        DB::transaction(function () use ($request, $role, $data): void {
-            $role = Role::query()->whereKey($role->id)->lockForUpdate()->firstOrFail();
-            $oldPermissionIds = $role->permissions()->orderBy('permissions.id')->pluck('permissions.id')->all();
-            $role->update(collect($data)->only(['name', 'description'])->all());
-            $role->permissions()->sync($data['permission_ids']);
-            $newPermissionIds = $role->permissions()->orderBy('permissions.id')->pluck('permissions.id')->all();
-            if ($oldPermissionIds !== $newPermissionIds) {
-                AuditLog::create([
-                    'branch_id' => $request->user()->branch_id,
-                    'user_id' => $request->user()->id,
-                    'action' => 'permissions_updated',
-                    'auditable_type' => Role::class,
-                    'auditable_id' => $role->id,
-                    'old_values' => ['permission_ids' => $oldPermissionIds],
-                    'new_values' => ['permission_ids' => $newPermissionIds],
-                    'ip' => $request->ip(),
-                ]);
-            }
+        $old = ['permissions' => $role->permissions()->pluck('slug')];
+        DB::transaction(function () use ($role, $data): void {
+            $role->update(array_intersect_key($data, array_flip(['name', 'description', 'home_module'])));
+            $this->syncRole($role, $data);
         });
+        $this->audit->log($request->user(), 'role.updated', 'role', $role->id, $old, $data);
 
-        return $role->fresh()->load('permissions');
+        return response()->json(['message' => 'Puesto actualizado.']);
     }
 
-    public function device(Request $r)
+    private function validateRole(Request $request, ?Role $role): array
     {
-        $d = $r->validate([
-            'push_token' => 'required|string|max:255', 'name' => 'required|string|max:100', 'platform' => 'nullable|string|max:30',
-            'notification_sound_mode' => 'sometimes|in:fixed,random',
-            'notification_channels' => 'sometimes|array|min:1|max:8',
-            'notification_channels.*' => ['required', 'string', 'max:120', 'distinct', 'regex:/^orders_arrival_(tone_v3_(default|bell|kitchen|soft|ding)|custom_v1_custom_[a-z0-9_]+)$/'],
+        return $request->validate([
+            'name' => [$role ? 'sometimes' : 'required', 'string', 'max:80'],
+            'description' => ['sometimes', 'nullable', 'string', 'max:255'],
+            'home_module' => ['sometimes', 'in:dashboard,pos,orders,kitchen,delivery,cash,inventory'],
+            'permissions' => ['sometimes', 'array'],
+            'permissions.*' => ['string', 'exists:permissions,slug'],
+            'notification_events' => ['sometimes', 'array'],
+            'notification_events.*' => ['string', Rule::in(array_keys(Notifier::EVENTS))],
         ]);
-
-        return response()->json(UserDevice::updateOrCreate(
-            ['push_token' => $d['push_token']],
-            $d + ['user_id' => $r->user()->id, 'last_seen_at' => now(), 'active' => true],
-        ), 201);
     }
 
-    public function notifications(Request $r)
+    private function syncRole(Role $role, array $data): void
     {
-        return $r->user()->notifications()->latest()->paginate(30);
-    }
-
-    public function preferences(Request $request): array
-    {
-        return [
-            'system_font_size' => $request->user()->system_font_size ?? 'medium',
-            'receipt_font_size' => $request->user()->receipt_font_size ?? 'small',
-        ];
-    }
-
-    public function updatePreferences(Request $request): array
-    {
-        $data = $request->validate([
-            'system_font_size' => ['sometimes', 'required', Rule::in(['small', 'medium', 'large'])],
-            'receipt_font_size' => ['sometimes', 'required', Rule::in(['small', 'medium', 'large'])],
-        ]);
-        if ($data === []) {
-            abort(422, 'Debes indicar al menos una preferencia de fuente.');
+        if (isset($data['permissions'])) {
+            $role->permissions()->sync(Permission::query()->whereIn('slug', $data['permissions'])->pluck('id'));
         }
-        $request->user()->update($data);
-
-        $user = $request->user()->fresh();
-
-        return [
-            'system_font_size' => $user->system_font_size ?? 'medium',
-            'receipt_font_size' => $user->receipt_font_size ?? 'small',
-        ];
+        if (isset($data['notification_events'])) {
+            DB::table('role_notification_events')->where('role_id', $role->id)->delete();
+            DB::table('role_notification_events')->insert(array_map(fn ($e) => ['role_id' => $role->id, 'event' => $e], array_values(array_unique($data['notification_events']))));
+        }
     }
 
-    public function read(Request $r, string $id)
+    private function sameBranch(Request $request, User $user): void
     {
-        $n = $r->user()->notifications()->findOrFail($id);
-        $n->markAsRead();
-
-        return $n;
+        abort_if($user->branch_id !== $request->user()->branch_id, 404);
     }
 
-    private function data(Request $request, bool $partial = false, ?User $user = null): array
+    private function temporaryPassword(): string
     {
-        $sometimes = $partial ? 'sometimes|' : '';
-        $request->merge(array_filter([
-            'email' => $request->has('email') ? mb_strtolower(trim((string) $request->input('email'))) : null,
-            'username' => $request->has('username') && $request->input('username') !== null
-                ? mb_strtolower(trim((string) $request->input('username')))
-                : null,
-        ], fn ($value) => $value !== null));
-
-        $data = $request->validate([
-            'name' => $sometimes.'required|string|max:150',
-            'username' => [$partial ? 'sometimes' : 'nullable', 'nullable', 'string', 'alpha_dash', 'max:50', Rule::unique('users', 'username')->ignore($user)],
-            'email' => [$partial ? 'sometimes' : 'required', 'email', Rule::unique('users', 'email')->ignore($user)],
-            'password' => $partial ? 'nullable|string|min:8' : 'required|string|min:8',
-            'role_id' => $sometimes.'required|exists:roles,id',
-            'active' => 'sometimes|boolean',
-        ]);
-
-        if ($partial && empty($data['password'])) {
-            unset($data['password']);
+        // Fácil de dictar: sin letras ambiguas (0/O, 1/l).
+        $alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+        $password = '';
+        for ($i = 0; $i < 8; $i++) {
+            $password .= $alphabet[random_int(0, strlen($alphabet) - 1)];
         }
 
-        return $data;
-    }
-
-    private function own(Request $request, User $user): void
-    {
-        abort_unless($user->branch_id === $request->user()->branch_id, 404);
-    }
-
-    private function guardAdministrativeAccess(Request $request, User $user, array $data): void
-    {
-        $deactivating = array_key_exists('active', $data) && ! (bool) $data['active'];
-        $changingRole = array_key_exists('role_id', $data) && (int) $data['role_id'] !== (int) $user->role_id;
-
-        abort_if($request->user()->is($user) && $deactivating, 422, 'No puedes desactivar tu propia cuenta.');
-        abort_if($request->user()->is($user) && $changingRole, 422, 'No puedes cambiar tu propio rol.');
-
-        if (! $user->active || $user->role?->slug !== 'administrador' || (! $deactivating && ! $changingRole)) {
-            return;
-        }
-
-        $activeAdministrators = User::query()
-            ->where('branch_id', $user->branch_id)
-            ->where('active', true)
-            ->whereHas('role', fn ($query) => $query->where('slug', 'administrador'))
-            ->count();
-
-        abort_if($activeAdministrators <= 1, 422, 'Debe permanecer al menos un administrador activo en la sucursal.');
+        return substr($password, 0, 4).'-'.substr($password, 4);
     }
 }

@@ -3,18 +3,27 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class InventoryBatch extends Model
 {
-    protected $fillable = ['branch_id', 'ingredient_id', 'purchase_item_id', 'lot_code', 'received_at', 'expires_at', 'initial_quantity', 'available_quantity', 'unit_cost'];
+    protected $table = 'inventory_batches';
+
+    protected $guarded = [];
 
     protected function casts(): array
     {
-        return ['received_at' => 'date', 'expires_at' => 'date', 'initial_quantity' => 'decimal:4', 'available_quantity' => 'decimal:4', 'unit_cost' => 'decimal:6'];
+        return [
+            'received_at' => 'datetime',
+            'expires_on' => 'date:Y-m-d',
+            'initial_quantity' => 'decimal:3',
+            'remaining_quantity' => 'decimal:3',
+            'unit_cost' => 'decimal:6',
+        ];
     }
 
-    public function ingredient()
+    public function ingredient(): BelongsTo
     {
-        return $this->belongsTo(Ingredient::class);
+        return $this->belongsTo(Ingredient::class, 'ingredient_id');
     }
 }

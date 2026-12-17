@@ -3,28 +3,34 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Product extends Model
 {
-    protected $fillable = ['branch_id', 'product_category_id', 'name', 'type', 'description', 'image_data_uri', 'active'];
+    protected $table = 'products';
+
+    protected $guarded = [];
 
     protected function casts(): array
     {
-        return ['active' => 'boolean'];
+        return [
+            'active' => 'boolean',
+        ];
     }
 
-    public function category()
+    public function category(): BelongsTo
     {
-        return $this->belongsTo(ProductCategory::class, 'product_category_id');
+        return $this->belongsTo(ProductCategory::class, 'category_id');
     }
 
-    public function variants()
+    public function sizes(): HasMany
     {
-        return $this->hasMany(ProductVariant::class);
+        return $this->hasMany(ProductSize::class, 'product_id');
     }
 
-    public function flavors()
+    public function flavors(): HasMany
     {
-        return $this->hasMany(ProductFlavor::class);
+        return $this->hasMany(Flavor::class, 'product_id');
     }
 }

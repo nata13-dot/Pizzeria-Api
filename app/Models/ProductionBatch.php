@@ -3,23 +3,32 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class ProductionBatch extends Model
 {
-    protected $fillable = ['branch_id', 'production_recipe_id', 'user_id', 'multiplier', 'produced_at', 'expires_at', 'notes'];
+    protected $table = 'production_batches';
+
+    protected $guarded = [];
 
     protected function casts(): array
     {
-        return ['produced_at' => 'datetime', 'expires_at' => 'date', 'multiplier' => 'decimal:4'];
+        return [
+            'batches' => 'decimal:3',
+            'output_quantity' => 'decimal:3',
+            'unit_cost' => 'decimal:6',
+            'produced_at' => 'datetime',
+            'expires_on' => 'date:Y-m-d',
+        ];
     }
 
-    public function recipe()
+    public function recipe(): BelongsTo
     {
         return $this->belongsTo(ProductionRecipe::class, 'production_recipe_id');
     }
 
-    public function outputs()
+    public function user(): BelongsTo
     {
-        return $this->hasMany(ProductionBatchOutput::class);
+        return $this->belongsTo(User::class, 'user_id');
     }
 }

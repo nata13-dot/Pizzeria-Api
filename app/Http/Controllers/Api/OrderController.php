@@ -2,313 +2,295 @@
 
 namespace App\Http\Controllers\Api;
 
-use App\Exceptions\StockShortageException;
+use App\Exceptions\BusinessRuleException;
 use App\Http\Controllers\Controller;
+use App\Models\BusinessProfile;
 use App\Models\Order;
-use App\Services\BranchSettings;
-use App\Services\Money;
-use App\Services\OrderService;
+use App\Models\User;
+use App\Services\BusinessClock;
+use App\Services\Orders;
+use App\Services\Settings;
+use App\Support\Phone;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Validation\Rule;
+use Illuminate\Support\Facades\Storage;
 
 class OrderController extends Controller
 {
-    public function index(Request $r)
+    public function __construct(private readonly Orders $orders, private readonly BusinessClock $clock) {}
+
+    /** Pedidos con filtros. Por defecto, los del día. */
+    public function index(Request $request): JsonResponse
     {
-        $filters = $r->validate([
-            'status' => 'nullable|in:draft,pending_payment,confirmed,kitchen_pending,preparing,prepared,ready,on_way,delivered,cancelled',
-            'date' => 'nullable|date',
-            'scheduled' => 'nullable|boolean',
-            'search' => 'nullable|string|max:100',
+        $request->validate([
+            'date' => ['sometimes', 'date_format:Y-m-d'],
+            'status' => ['sometimes', 'string'],
+            'type' => ['sometimes', 'in:pickup,delivery'],
+            'payment_status' => ['sometimes', 'in:unpaid,partial,paid,courtesy'],
         ]);
+        $user = $request->user();
+        $search = trim($request->string('search')->toString());
 
-        return Order::with(['customer', 'items.flavors.flavor', 'items.modifiers', 'items.components', 'payments', 'delivery'])
-            ->where('branch_id', $r->user()->branch_id)
-            ->when($filters['status'] ?? null, fn ($query, $status) => $query->where('status', $status))
-            ->when($filters['date'] ?? null, fn ($query, $date) => DB::connection()->getDriverName() === 'sqlite'
-                ? $query->whereDate('order_date', $date)
-                : $query->where('order_date', $date))
-            ->when(array_key_exists('scheduled', $filters), fn ($query) => $filters['scheduled'] ? $query->whereNotNull('scheduled_at') : $query->whereNull('scheduled_at'))
-            ->when($filters['search'] ?? null, fn ($query, $search) => $query->where(fn ($nested) => $nested
-                ->where('daily_number', $search)
-                ->orWhereHas('customer', fn ($customer) => $customer->where('name', 'like', "%{$search}%")->orWhere('phone', 'like', "%{$search}%"))))
-            ->orderByDesc('order_date')
-            ->orderByDesc('daily_number')
-            ->paginate(30);
-    }
-
-    public function operation(Request $request)
-    {
-        $data = $request->validate(['key' => 'required|string|min:8|max:100|regex:/^[A-Za-z0-9._:-]+$/']);
-        $order = Order::where('branch_id', $request->user()->branch_id)
-            ->where('user_id', $request->user()->id)
-            ->where('idempotency_key', $data['key'])
-            ->first();
-
-        return response()->json(['order' => $order?->only(['id', 'daily_number', 'status', 'total', 'scheduled_at'])])
-            ->header('Cache-Control', 'no-store');
-    }
-
-    public function show(Request $r, Order $order)
-    {
-        $this->own($r, $order);
-
-        return $order->load(['items.flavors', 'items.modifiers', 'items.components', 'items.ingredients.ingredient', 'payments', 'delivery', 'histories']);
-    }
-
-    public function store(Request $r, OrderService $service)
-    {
-        $idempotencyKey = $r->header('Idempotency-Key');
-        if ($idempotencyKey !== null) {
-            validator(['idempotency_key' => $idempotencyKey], [
-                'idempotency_key' => 'required|string|min:8|max:100|regex:/^[A-Za-z0-9._:-]+$/',
-            ])->validate();
-
-        }
-        // Resolve a previously committed operation before validating a now-obsolete cart.
-        $existing = $idempotencyKey ? Order::where('branch_id', $r->user()->branch_id)->where('idempotency_key', $idempotencyKey)->first() : null;
-        if ($existing) {
-            return response()->json($existing->load(['customer', 'items.flavors.flavor', 'items.modifiers', 'items.components', 'items.ingredients.ingredient', 'payments', 'delivery', 'histories']));
-        }
-        $d = $this->data($r);
-        if ($idempotencyKey !== null) {
-            $d['idempotency_key'] = $idempotencyKey;
-        }
-        $d['customer_id'] = $r->validate([
-            'customer_id' => [
-                'nullable',
-                Rule::exists('customers', 'id')->where('branch_id', $r->user()->branch_id),
-            ],
-        ])['customer_id'] ?? null;
-        $d['status'] = $d['status'] ?? 'confirmed';
-        abort_if(
-            ((float) ($d['discount'] ?? 0) > 0 || (bool) ($d['courtesy'] ?? false))
-            && $r->user()->role?->slug !== 'administrador',
-            403,
-            'Solo un administrador puede autorizar descuentos o cortesías.',
-        );
-
-        $existing = $idempotencyKey
-            ? Order::where('branch_id', $r->user()->branch_id)->where('idempotency_key', $idempotencyKey)->first()
-            : null;
-
-        return response()->json($existing?->load([
-            'customer',
-            'items.flavors.flavor',
-            'items.modifiers',
-            'items.components',
-            'items.ingredients.ingredient',
-            'payments',
-            'delivery',
-            'histories',
-        ]) ?? $service->create($d, $r->user()), $existing ? 200 : 201);
-    }
-
-    public function confirm(Request $r, Order $order, OrderService $service)
-    {
-        $this->own($r, $order);
-        $p = $r->validate([
-            'payments' => $order->courtesy
-                ? 'present|array|max:0'
-                : ($order->collect_on_delivery ? 'present|array' : 'required|array|min:1'),
-            'payments.*.method' => 'required|in:cash,transfer,courtesy',
-            'payments.*.amount' => 'required|numeric|min:0',
-            'payments.*.reference' => 'nullable|string',
-        ]);
-
-        return $service->confirm($order, $p['payments'], $r->user());
-    }
-
-    public function kitchen(Request $r, Order $order, OrderService $service)
-    {
-        $this->own($r, $order);
-        $data = $r->validate(['allow_stock_shortage' => 'sometimes|boolean']);
-
-        try {
-            return $service->sendToKitchen(
-                $order,
-                $r->user(),
-                (bool) ($data['allow_stock_shortage'] ?? false),
-            );
-        } catch (StockShortageException $exception) {
-            return response()->json([
-                'message' => $exception->getMessage(),
-                'code' => 'stock_shortage',
-                'stock_warnings' => $exception->warnings,
-                'errors' => ['stock_shortage' => [$exception->getMessage()]],
-            ], 422);
-        }
-    }
-
-    public function status(Request $r, Order $order, OrderService $service)
-    {
-        $this->own($r, $order);
-        $d = $r->validate(['status' => 'required|in:preparing,prepared,ready,on_way,delivered']);
-
-        return $service->status($order, $d['status'], $r->user());
-    }
-
-    public function cancel(Request $r, Order $order, OrderService $service)
-    {
-        $this->own($r, $order);
-        $data = $r->validate(['comment' => 'nullable|string|max:500']);
-
-        return $service->cancel($order, $r->user(), $data['comment'] ?? null);
-    }
-
-    public function kitchenOrders(Request $r, BranchSettings $settings)
-    {
-        $showPrices = (bool) $settings->get($r->user()->branch_id, 'show_kitchen_prices');
-        $orderColumns = ['id', 'branch_id', 'daily_number', 'status', 'type', 'scheduled_at', 'notes', 'created_at'];
-        $itemColumns = ['id', 'order_id', 'name', 'quantity', 'notes'];
-        $modifierColumns = ['id', 'order_item_id', 'modifier_id', 'name'];
-        if ($showPrices) {
-            array_push($orderColumns, 'subtotal', 'discount', 'delivery_fee', 'total', 'courtesy');
-            array_push($itemColumns, 'unit_price', 'total');
-            $modifierColumns[] = 'price';
-        }
-
-        $orders = Order::query()
-            ->select($orderColumns)
-            ->with([
-                'customer:id,name',
-                'delivery:id,order_id,recipient',
-                'items' => fn ($query) => $query->select($itemColumns),
-                'items.flavors:id,order_item_id,product_flavor_id,ratio',
-                'items.flavors.flavor:id,name',
-                'items.modifiers' => fn ($query) => $query->select($modifierColumns),
-                'items.components:id,order_item_id,name,quantity,flavors,modifiers,notes',
-                'histories' => fn ($query) => $query
-                    ->select(['id', 'order_id', 'to_status', 'created_at'])
-                    ->whereIn('to_status', ['kitchen_pending', 'preparing', 'prepared'])
-                    ->orderBy('created_at'),
-            ])
-            ->where('branch_id', $r->user()->branch_id)
-            ->whereIn('status', ['kitchen_pending', 'preparing', 'prepared'])
-            ->orderByRaw('scheduled_at IS NULL')
-            ->orderBy('scheduled_at')
-            ->orderBy('created_at')
-            ->get();
-
-        if (! $showPrices) {
-            $orders->each(function (Order $order): void {
-                $order->items->each(function ($item): void {
-                    $item->components->each(function ($component): void {
-                        $component->modifiers = collect($component->modifiers)
-                            ->map(fn ($modifier) => collect($modifier)->except('price')->all())
-                            ->all();
-                    });
-                });
-            });
-        }
-
-        return $orders;
-    }
-
-    public function deliveryOrders(Request $r, BranchSettings $settings)
-    {
-        $filters = $r->validate([
-            'view' => 'nullable|in:all,operational,scheduled',
-        ]);
-        $view = $filters['view'] ?? 'all';
-        $leadMinutes = max(0, $settings->integer($r->user()->branch_id, 'delivery_lead_minutes'));
-        $orders = Order::with(['items.flavors.flavor', 'items.modifiers', 'items.components', 'delivery', 'payments'])
-            ->where('branch_id', $r->user()->branch_id)
-            ->where('type', 'delivery')
-            ->where(function ($query) use ($leadMinutes, $view): void {
-                if ($view === 'scheduled') {
-                    $query->whereNotNull('scheduled_at')
-                        ->whereNotIn('status', ['draft', 'pending_payment', 'cancelled', 'delivered']);
-
-                    return;
-                }
-
-                $query->whereIn('status', ['ready', 'on_way'])
-                    ->orWhere(fn ($scheduled) => $scheduled
-                        ->whereNotNull('scheduled_at')
-                        ->when($view === 'operational', fn ($visible) => $visible->where('scheduled_at', '<=', now()->addMinutes($leadMinutes)))
-                        ->whereNotIn('status', ['draft', 'pending_payment', 'cancelled', 'delivered']));
+        $orders = $this->scoped($user)
+            ->with(['customer:id,name,phone', 'delivery:order_id,zone_name,driver_id,address', 'delivery.driver:id,name'])
+            ->when(! $search, fn ($q) => $q->where('business_date', $request->input('date', $this->clock->today($user->branch_id))))
+            ->when($request->filled('status'), fn ($q) => $q->whereIn('status', explode(',', $request->string('status'))))
+            ->when($request->filled('type'), fn ($q) => $q->where('type', $request->string('type')))
+            ->when($request->filled('payment_status'), fn ($q) => $q->where('payment_status', $request->string('payment_status')))
+            ->when($search !== '', function ($q) use ($search) {
+                $phone = Phone::normalize($search);
+                $q->where(fn ($w) => $w
+                    ->when(ctype_digit(ltrim($search, '#')) && strlen(ltrim($search, '#')) <= 4, fn ($x) => $x->orWhere('daily_number', (int) ltrim($search, '#')))
+                    ->orWhere('contact_name', 'like', "%{$search}%")
+                    ->when($phone && strlen($phone) >= 4, fn ($x) => $x->orWhere('contact_phone', 'like', "%{$phone}%")));
             })
-            ->orderBy('scheduled_at')
-            ->get();
+            ->orderByDesc('confirmed_at')->orderByDesc('id')
+            ->paginate($this->perPage($request));
 
-        return $orders->each(function (Order $order): void {
-            $paid = $order->courtesy ? (float) $order->total : (float) $order->payments->sum('amount');
-            $due = $order->courtesy ? 0.0 : max(0, (float) $order->total - $paid);
-            $order->setAttribute('amount_paid', $paid);
-            $order->setAttribute('amount_due', $due);
-            $order->setAttribute('payment_status', $order->courtesy ? 'courtesy' : ($due <= .009 ? 'paid' : ($paid > 0 ? 'partial' : 'unpaid')));
-            $order->setAttribute('collection_required', $due > .009);
-        });
+        return response()->json($orders);
     }
 
-    public function paymentReceived(Request $r, Order $order, BranchSettings $settings)
+    public function show(Request $request, Order $order): JsonResponse
     {
-        $this->own($r, $order);
-        abort_unless(
-            $order->type === 'delivery' && $order->delivery && $order->collect_on_delivery,
-            422,
-            'El pedido no tiene cobro contra entrega.',
-        );
-        $data = $r->validate([
-            'method' => 'required|in:cash,transfer',
-            'reference' => 'nullable|required_if:method,transfer|string|max:150',
+        $this->authorizeView($request->user(), $order);
+
+        return response()->json($this->detail($order, $request->user()));
+    }
+
+    public function store(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'type' => ['required', 'in:pickup,delivery'],
+            'channel' => ['sometimes', 'in:counter,phone,whatsapp,other'],
+            'scheduled_for' => ['nullable', 'date_format:Y-m-d H:i'],
+            'notes' => ['nullable', 'string', 'max:500'],
+            'customer_id' => ['nullable', 'integer'],
+            'customer' => ['nullable', 'array'],
+            'customer.phone' => ['nullable', 'string', 'max:20'],
+            'customer.name' => ['nullable', 'string', 'max:120'],
+            'contact_name' => ['nullable', 'string', 'max:120'],
+            'contact_phone' => ['nullable', 'string', 'max:20'],
+            'delivery' => ['required_if:type,delivery', 'nullable', 'array'],
+            'delivery.address_id' => ['nullable', 'integer'],
+            'delivery.address' => ['nullable', 'string', 'max:255'],
+            'delivery.references' => ['nullable', 'string', 'max:255'],
+            'delivery.map_url' => ['nullable', 'url', 'max:500'],
+            'delivery.zone_id' => ['nullable', 'integer'],
+            'delivery.collect_on_delivery' => ['sometimes', 'boolean'],
+            'delivery.cash_to_bring' => ['nullable', 'numeric', 'min:0', 'max:100000'],
+            'delivery.save_address' => ['sometimes', 'boolean'],
+            'items' => ['required', 'array', 'min:1', 'max:60'],
+            'items.*.type' => ['sometimes', 'in:product,combo'],
+            'items.*.size_id' => ['required_unless:items.*.type,combo', 'nullable', 'integer'],
+            'items.*.combo_id' => ['required_if:items.*.type,combo', 'nullable', 'integer'],
+            'items.*.quantity' => ['sometimes', 'integer', 'between:1,99'],
+            'items.*.flavors' => ['sometimes', 'array', 'max:10'],
+            'items.*.flavors.*' => ['integer'],
+            'items.*.extras' => ['sometimes', 'array', 'max:20'],
+            'items.*.extras.*' => ['integer'],
+            'items.*.notes' => ['nullable', 'string', 'max:255'],
+            'items.*.parts' => ['sometimes', 'array', 'max:40'],
+            'items.*.parts.*.combo_item_id' => ['required', 'integer'],
+            'items.*.parts.*.flavors' => ['sometimes', 'array', 'max:10'],
+            'items.*.parts.*.flavors.*' => ['integer'],
+            'items.*.parts.*.extras' => ['sometimes', 'array', 'max:20'],
+            'items.*.parts.*.extras.*' => ['integer'],
+            'items.*.parts.*.notes' => ['nullable', 'string', 'max:255'],
+            'discount' => ['nullable', 'numeric', 'min:0', 'max:100000'],
+            'discount_reason' => ['nullable', 'string', 'max:255'],
+            'redeem_points' => ['nullable', 'numeric', 'min:0', 'max:1000000'],
+            'courtesy' => ['sometimes', 'boolean'],
+            'allow_shortage' => ['sometimes', 'boolean'],
+            'payments' => ['sometimes', 'array', 'max:4'],
+            ...$this->paymentRules('payments.*.'),
+            'approval' => ['sometimes', 'nullable', 'array'],
+            'approval.username' => ['nullable', 'string', 'max:50'],
+            'approval.password' => ['nullable', 'string', 'max:200'],
+        ], [
+            'items.required' => 'Agrega al menos un producto al pedido.',
+            'items.min' => 'Agrega al menos un producto al pedido.',
+            'delivery.required_if' => 'Escribe los datos de entrega.',
         ]);
-        abort_unless(
-            in_array($data['method'], $settings->activePaymentMethods($order->branch_id), true),
-            422,
-            'El método de pago está desactivado en los ajustes.',
-        );
-        DB::transaction(function () use ($r, $order, $data): void {
-            $order = Order::query()->whereKey($order->id)->lockForUpdate()->firstOrFail();
-            abort_unless(
-                $order->status === 'on_way',
-                422,
-                'El cobro contra entrega solo puede registrarse durante el reparto.',
-            );
-            $paid = Money::sum($order->payments()->pluck('amount'));
-            $due = Money::total(Money::normalize($order->total), $paid, '0.00');
-            abort_if($order->courtesy || Money::compare($due, 0) === 0, 422, 'El pedido no tiene saldo pendiente por cobrar.');
-            $order->payments()->create([
-                'method' => $data['method'],
-                'amount' => $due,
-                'reference' => $data['reference'] ?? null,
-                'user_id' => $r->user()->id,
-            ]);
-            $order->delivery()->lockForUpdate()->firstOrFail()->update(['payment_received' => true]);
-        });
+        foreach (['customer.phone', 'contact_phone'] as $field) {
+            $value = data_get($data, $field);
+            if ($value !== null && $value !== '' && ! Phone::isValid($value)) {
+                throw new BusinessRuleException('El teléfono debe tener 10 dígitos.', 'invalid_phone', 422, [], $field);
+            }
+        }
+        $data['idempotency_key'] = $this->idempotencyKey($request)
+            ?? throw new BusinessRuleException('Falta la clave de la operación. Actualiza la app.', 'idempotency_required', 422);
 
-        return $order->delivery->fresh();
+        $result = $this->orders->create($request->user(), $data);
+
+        return response()->json($this->detail($result['order'], $request->user()) + ['replayed' => $result['replayed']], $result['replayed'] ? 200 : 201);
     }
 
-    private function data(Request $r): array
+    public function pay(Request $request, Order $order): JsonResponse
     {
-        return $r->validate([
-            'pricing_expectation' => 'sometimes|array:items,delivery_fee,total|required_array_keys:items,delivery_fee,total',
-            'pricing_expectation.items' => 'required_with:pricing_expectation|array|min:1',
-            'pricing_expectation.items.*.unit_price' => 'required|numeric|min:0|max:9999999999.99',
-            'pricing_expectation.items.*.total' => 'required|numeric|min:0|max:9999999999.99',
-            'pricing_expectation.delivery_fee' => 'required_with:pricing_expectation|numeric|min:0|max:9999999999.99',
-            'pricing_expectation.total' => 'required_with:pricing_expectation|numeric|min:0|max:9999999999.99',
-            'status' => 'sometimes|in:draft,pending_payment,confirmed', 'type' => 'required|in:pickup,whatsapp,delivery,dine_in', 'sales_channel' => 'sometimes|in:local,whatsapp,phone,other', 'scheduled_at' => 'nullable|date|after:now',
-            'contact_name' => 'required_if:type,pickup|nullable|string|max:150', 'contact_phone' => 'required_if:type,pickup|nullable|string|max:30',
-            'discount' => 'sometimes|numeric|min:0', 'delivery_fee' => 'sometimes|numeric|min:0', 'courtesy' => 'sometimes|boolean', 'collect_on_delivery' => 'sometimes|boolean', 'notes' => 'nullable|string',
-            'items' => 'required|array|min:1', 'items.*.product_variant_id' => 'required_without:items.*.combo_id|exists:product_variants,id',
-            'items.*.combo_id' => 'required_without:items.*.product_variant_id|exists:combos,id', 'items.*.quantity' => 'required|numeric|gt:0|max:99999999.99|decimal:0,2',
-            'items.*.flavor_ids' => 'array', 'items.*.flavor_ids.*' => 'exists:product_flavors,id', 'items.*.modifier_ids' => 'array', 'items.*.modifier_ids.*' => 'exists:modifiers,id',
-            'items.*.components' => 'array', 'items.*.components.*.combo_item_id' => 'required|exists:combo_items,id', 'items.*.components.*.flavor_ids' => 'array',
-            'items.*.components.*.unit_index' => 'sometimes|integer|min:1',
-            'items.*.components.*.flavor_ids.*' => 'exists:product_flavors,id', 'items.*.components.*.modifier_ids' => 'array', 'items.*.components.*.modifier_ids.*' => 'exists:modifiers,id',
-            'items.*.components.*.notes' => 'nullable|string',
-            'items.*.notes' => 'nullable|string', 'payments' => 'array', 'payments.*.method' => 'required|in:cash,transfer,courtesy', 'payments.*.amount' => 'required|numeric|min:0',
-            'payments.*.reference' => 'nullable|string', 'delivery' => 'required_if:type,delivery|array', 'delivery.recipient' => 'required_with:delivery|string|max:150',
-            'delivery.phone' => 'required_with:delivery|string|max:30', 'delivery.address' => 'required_with:delivery|string|max:255', 'delivery.references' => 'nullable|string', 'delivery.map_url' => ['nullable', 'url', 'max:2048', 'regex:/^https:\/\//i'], 'delivery.delivery_zone' => 'nullable|string|max:100',
+        $this->authorizeView($request->user(), $order);
+        $data = $request->validate(['payments' => ['required', 'array', 'min:1', 'max:4'], ...$this->paymentRules('payments.*.')]);
+        $order = $this->orders->pay($order, $request->user(), $data['payments']);
+
+        return response()->json($this->detail($order, $request->user()));
+    }
+
+    /** Avanza el estado: preparing, ready, out_for_delivery o completed. */
+    public function status(Request $request, Order $order): JsonResponse
+    {
+        $this->authorizeView($request->user(), $order);
+        $data = $request->validate([
+            'status' => ['required', 'in:preparing,ready,out_for_delivery,completed'],
+            'note' => ['nullable', 'string', 'max:255'],
+            'payments' => ['sometimes', 'array', 'max:4'],
+            ...$this->paymentRules('payments.*.'),
+        ]);
+        $order = $this->orders->transition($order, $request->user(), $data['status'], $data);
+
+        return response()->json($this->detail($order, $request->user()));
+    }
+
+    public function cancel(Request $request, Order $order): JsonResponse
+    {
+        $this->authorizeView($request->user(), $order);
+        $data = $request->validate([
+            'reason' => ['required', 'string', 'min:3', 'max:255'],
+            'approval' => ['sometimes', 'nullable', 'array'],
+            'approval.username' => ['nullable', 'string', 'max:50'],
+            'approval.password' => ['nullable', 'string', 'max:200'],
+        ], ['reason.required' => 'Escribe por qué se cancela el pedido.']);
+        $order = $this->orders->cancel($order, $request->user(), $data['reason'], $data['approval'] ?? null);
+
+        return response()->json($this->detail($order, $request->user()));
+    }
+
+    public function assignDriver(Request $request, Order $order): JsonResponse
+    {
+        $this->authorizeView($request->user(), $order);
+        $data = $request->validate(['driver_id' => ['present', 'nullable', 'integer']]);
+        $order = $this->orders->assignDriver($order, $request->user(), $data['driver_id']);
+
+        return response()->json($this->detail($order, $request->user()));
+    }
+
+    /** Tablero de cocina: lo que hay que preparar ahora. Sin datos de pago. */
+    public function kitchen(Request $request, Settings $settings): JsonResponse
+    {
+        $user = $request->user();
+        $showPrices = $settings->for($user->branch_id)->show_prices_in_kitchen;
+        $orders = Order::query()->where('branch_id', $user->branch_id)
+            ->where(fn ($q) => $q->whereIn('status', ['preparing'])
+                ->orWhere(fn ($w) => $w->where('status', 'confirmed')->whereNotNull('kitchen_notified_at'))
+                ->orWhere(fn ($w) => $w->where('status', 'ready')->where('ready_at', '>=', now()->subMinutes(15))))
+            ->with(['items' => fn ($q) => $q->orderBy('sort_order')->with('flavors', 'extras', 'parts.flavors', 'parts.extras')])
+            ->orderByRaw("FIELD(status, 'preparing', 'confirmed', 'ready')")
+            ->orderByRaw('COALESCE(scheduled_for, confirmed_at)')->orderBy('id')
+            ->limit(60)->get();
+
+        return response()->json(['data' => $orders->map(fn (Order $o) => [
+            'id' => $o->id, 'daily_number' => $o->daily_number, 'status' => $o->status, 'type' => $o->type,
+            'scheduled_for' => $o->scheduled_for, 'confirmed_at' => $o->confirmed_at, 'preparing_at' => $o->preparing_at, 'ready_at' => $o->ready_at,
+            'contact_name' => $o->contact_name, 'notes' => $o->notes,
+            'items' => $o->items->whereNull('parent_item_id')->values()->map(fn ($i) => $this->kitchenItem($i, $showPrices)),
+        ]), 'server_time' => now()]);
+    }
+
+    /** Tablero de reparto: pedidos a domicilio listos o en camino. */
+    public function delivery(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        $orders = Order::query()->where('branch_id', $user->branch_id)->where('type', 'delivery')
+            ->whereIn('status', ['confirmed', 'preparing', 'ready', 'out_for_delivery'])
+            ->with(['delivery.driver:id,name', 'items' => fn ($q) => $q->whereNull('parent_item_id')->orderBy('sort_order')])
+            ->when(! $user->hasPermission('delivery.assign'), fn ($q) => $q->whereHas('delivery', fn ($d) => $d->whereNull('driver_id')->orWhere('driver_id', $user->id)))
+            ->orderByRaw("FIELD(status, 'out_for_delivery', 'ready', 'preparing', 'confirmed')")
+            ->orderBy('confirmed_at')->orderBy('id')->limit(60)->get();
+
+        return response()->json(['data' => $orders->map(fn (Order $o) => [
+            'id' => $o->id, 'daily_number' => $o->daily_number, 'status' => $o->status,
+            'contact_name' => $o->contact_name, 'contact_phone' => $o->contact_phone,
+            'address' => $o->delivery->address, 'references' => $o->delivery->references, 'map_url' => $o->delivery->map_url,
+            'zone' => $o->delivery->zone_name, 'driver' => $o->delivery->driver?->only(['id', 'name']),
+            'collect_on_delivery' => $o->delivery->collect_on_delivery,
+            'amount_to_collect' => $o->payment_status === 'paid' || $o->payment_status === 'courtesy' ? '0.00' : number_format((float) $o->total - (float) $o->paid_total, 2, '.', ''),
+            'cash_to_bring' => $o->delivery->cash_to_bring,
+            'items' => $o->items->map(fn ($i) => ($i->quantity > 1 ? "{$i->quantity}× " : '').$i->name),
+            'notes' => $o->notes, 'ready_at' => $o->ready_at, 'dispatched_at' => $o->delivery->dispatched_at,
+        ]), 'drivers' => $user->hasPermission('delivery.assign') ? $this->drivers($user->branch_id) : []]);
+    }
+
+    /** Datos para imprimir el ticket del cliente o la comanda de cocina. */
+    public function receipt(Request $request, Order $order): JsonResponse
+    {
+        $this->authorizeView($request->user(), $order);
+        $profile = BusinessProfile::query()->findOrFail($order->branch_id);
+
+        return response()->json([
+            'business' => $profile->only(['display_name', 'phone', 'whatsapp', 'address', 'receipt_footer'])
+                + ['logo_url' => $profile->logo_path ? Storage::disk('public')->url($profile->logo_path) : null],
+            'order' => $this->detail($order, $request->user()),
+            'timezone' => $this->clock->timezone($order->branch_id),
         ]);
     }
 
-    private function own(Request $r, Order $o): void
+    private function detail(Order $order, User $user): array
     {
-        abort_unless($o->branch_id === $r->user()->branch_id, 404);
+        $order->load([
+            'items' => fn ($q) => $q->whereNull('parent_item_id')->orderBy('sort_order')->with('flavors', 'extras', 'parts.flavors', 'parts.extras'),
+            'delivery.driver:id,name', 'customer:id,name,phone,points_balance', 'user:id,name',
+            'payments' => fn ($q) => $q->orderBy('id')->with('user:id,name'),
+            'history' => fn ($q) => $q->orderBy('id')->with('user:id,name'),
+        ]);
+        $data = $order->toArray();
+        $data['status_label'] = Orders::STATUS_LABELS[$order->status];
+        $data['pending_amount'] = in_array($order->payment_status, ['paid', 'courtesy'], true) || $order->status === 'cancelled'
+            ? '0.00' : number_format((float) $order->total - (float) $order->paid_total, 2, '.', '');
+        $data['can'] = [
+            'cancel' => $order->status !== 'completed' && $order->status !== 'cancelled',
+            'pay' => ! in_array($order->payment_status, ['paid', 'courtesy'], true) && $order->status !== 'cancelled' && $user->hasPermission('pos.sell'),
+        ];
+        // Cocina y reparto no necesitan ver pagos ni referencias.
+        if (! $user->hasPermission('pos.sell') && ! $user->hasPermission('orders.view')) {
+            unset($data['payments'], $data['discount_reason']);
+        }
+
+        return $data;
+    }
+
+    private function kitchenItem($item, bool $showPrices): array
+    {
+        return array_filter([
+            'id' => $item->id, 'name' => $item->name, 'quantity' => $item->quantity, 'notes' => $item->notes,
+            'flavors' => $item->flavors->map(fn ($f) => ['name' => $f->name, 'fraction' => $f->fraction]),
+            'extras' => $item->extras->map(fn ($e) => ['name' => $e->name, 'kind' => $e->kind]),
+            'parts' => $item->parts->map(fn ($p) => $this->kitchenItem($p, false)),
+            'line_total' => $showPrices ? $item->line_total : null,
+        ], fn ($v) => $v !== null);
+    }
+
+    private function scoped(User $user): Builder
+    {
+        return Order::query()->where('branch_id', $user->branch_id);
+    }
+
+    private function authorizeView(User $user, Order $order): void
+    {
+        abort_if($order->branch_id !== $user->branch_id, 404);
+    }
+
+    private function drivers(int $branchId): array
+    {
+        return User::query()->where('branch_id', $branchId)->where('active', true)->orderBy('name')->get(['id', 'name', 'role_id'])
+            ->filter(fn (User $u) => $u->hasPermission('delivery.use'))->map(fn ($u) => $u->only(['id', 'name']))->values()->all();
+    }
+
+    private function paymentRules(string $prefix): array
+    {
+        return [
+            "{$prefix}method" => ['required', 'in:cash,transfer'],
+            "{$prefix}amount" => ['required', 'numeric', 'gt:0', 'max:100000'],
+            "{$prefix}received_amount" => ['nullable', 'numeric', 'min:0', 'max:100000'],
+            "{$prefix}reference" => ['nullable', 'string', 'max:100'],
+        ];
     }
 }

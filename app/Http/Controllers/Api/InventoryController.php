@@ -2,299 +2,306 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Exceptions\BusinessRuleException;
 use App\Http\Controllers\Controller;
-use App\Models\Alert;
 use App\Models\Ingredient;
-use App\Models\InventoryAdjustment;
+use App\Models\IngredientCategory;
+use App\Models\IngredientPresentation;
 use App\Models\InventoryBatch;
 use App\Models\InventoryMovement;
-use App\Models\Order;
-use App\Models\ProductionBatch;
-use App\Models\Purchase;
-use App\Services\BranchClock;
-use App\Services\InventoryService;
+use App\Models\Supplier;
+use App\Services\Audit;
+use App\Services\BusinessClock;
+use App\Services\Inventory;
+use App\Support\Dec;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Validation\ValidationException;
+use Illuminate\Validation\Rule;
 
+/**
+ * Inventario pensado para responder: ¿qué tengo?, ¿qué me falta? y ¿qué caduca?
+ */
 class InventoryController extends Controller
 {
-    private const REMOVAL_REASONS = ['waste', 'expiry', 'preparation_error', 'gift', 'internal_use', 'loss'];
+    public function __construct(private readonly Inventory $inventory, private readonly BusinessClock $clock, private readonly Audit $audit) {}
 
-    public function summary(Request $request, BranchClock $clock)
+    /** Existencias con su estado: ok, low (por debajo del mínimo) u out (agotado). */
+    public function overview(Request $request): JsonResponse
     {
-        $rows = $this->inventoryItemsQuery($request, $clock)->where('ingredients.active', true)->get();
-        $today = $clock->today($request->user()->branch_id)->toDateString();
-        // The per-ingredient alert window cannot be represented by a single fixed date.
-        $expiringCount = InventoryBatch::query()
-            ->join('ingredients', 'ingredients.id', '=', 'inventory_batches.ingredient_id')
-            ->where('inventory_batches.branch_id', $request->user()->branch_id)
-            ->where('ingredients.active', true)
-            ->where('inventory_batches.available_quantity', '>', 0)
-            ->whereNotNull('inventory_batches.expires_at')
-            ->whereDate('inventory_batches.expires_at', '>=', $today)
-            ->get(['inventory_batches.expires_at', 'ingredients.expiry_alert_days'])
-            ->filter(fn ($row) => $row->expires_at->toDateString() <= $clock->today($request->user()->branch_id)->addDays((int) $row->expiry_alert_days)->toDateString())
-            ->count();
+        $branchId = $request->user()->branch_id;
+        $today = $this->clock->today($branchId);
+        $status = $request->string('status')->toString();
 
-        return [
-            'available' => $rows->where('stock_status', 'available')->count(),
-            'low' => $rows->whereIn('stock_status', ['low', 'critical'])->count(),
-            'critical' => $rows->where('stock_status', 'critical')->count(),
-            'out' => $rows->where('stock_status', 'out')->count(),
-            'expiring' => $expiringCount,
-        ];
-    }
+        $query = Ingredient::query()
+            ->leftJoin('inventory_stock as s', fn ($j) => $j->on('s.ingredient_id', '=', 'ingredients.id')->where('s.branch_id', $branchId))
+            ->leftJoin('ingredient_categories as c', 'c.id', '=', 'ingredients.category_id')
+            ->where('ingredients.active', $request->boolean('inactive') ? false : true)
+            ->when($request->filled('category_id'), fn ($q) => $q->where('ingredients.category_id', $request->integer('category_id')))
+            ->when($request->filled('search'), fn ($q) => $q->where('ingredients.name', 'like', '%'.$request->string('search').'%'))
+            ->when($status === 'out', fn ($q) => $q->where('ingredients.min_stock', '>', 0)->whereRaw('COALESCE(s.quantity, 0) <= 0'))
+            ->when($status === 'low', fn ($q) => $q->whereRaw('COALESCE(s.quantity, 0) > 0 AND COALESCE(s.quantity, 0) < ingredients.min_stock'))
+            ->when($status === 'attention', fn ($q) => $q->whereRaw('COALESCE(s.quantity, 0) < ingredients.min_stock'))
+            ->select('ingredients.id', 'ingredients.name', 'ingredients.unit', 'ingredients.min_stock', 'ingredients.is_produced', 'ingredients.last_unit_cost', 'ingredients.category_id',
+                'c.name as category', DB::raw('COALESCE(s.quantity, 0) AS stock'))
+            ->selectSub(InventoryBatch::query()->selectRaw('MIN(expires_on)')->whereColumn('ingredient_id', 'ingredients.id')
+                ->where('branch_id', $branchId)->where('remaining_quantity', '>', 0), 'next_expiry')
+            ->orderByRaw('CASE WHEN COALESCE(s.quantity, 0) <= 0 AND ingredients.min_stock > 0 THEN 0 WHEN COALESCE(s.quantity, 0) < ingredients.min_stock THEN 1 ELSE 2 END')
+            ->orderBy('ingredients.name');
 
-    public function items(Request $request, BranchClock $clock)
-    {
-        $filters = $request->validate([
-            'search' => 'nullable|string|max:100',
-            'status' => 'nullable|in:available,low,critical,out',
-            'active' => 'nullable|boolean',
-            'page' => 'nullable|integer|min:1',
-        ]);
-        $query = $this->inventoryItemsQuery($request, $clock)
-            ->when(isset($filters['search']) && $filters['search'] !== '', fn ($q) => $q->where(fn ($match) => $match
-                ->where('ingredients.name', 'like', "%{$filters['search']}%")
-                ->orWhere('ingredients.sku', 'like', "%{$filters['search']}%")))
-            ->when(isset($filters['active']), fn ($q) => $q->where('ingredients.active', $filters['active']));
-        if (isset($filters['status'])) {
-            $today = $clock->today($request->user()->branch_id)->toDateString();
-            $stock = 'COALESCE((SELECT SUM(available_quantity) FROM inventory_batches WHERE inventory_batches.ingredient_id = ingredients.id AND (expires_at IS NULL OR expires_at >= ?)), 0)';
-            match ($filters['status']) {
-                'out' => $query->whereRaw("{$stock} <= 0", [$today]),
-                'critical' => $query->whereRaw("{$stock} > 0 AND {$stock} <= ingredients.critical_stock", [$today, $today]),
-                'low' => $query->whereRaw("{$stock} > ingredients.critical_stock AND {$stock} <= ingredients.minimum_stock", [$today, $today]),
-                'available' => $query->whereRaw("{$stock} > ingredients.minimum_stock", [$today]),
-            };
-        }
+        $page = $query->paginate($this->perPage($request, 50));
+        $page->getCollection()->transform(function ($row) use ($today) {
+            $stock = Dec::qty($row->stock);
+            $min = Dec::qty($row->min_stock);
 
-        return $query->orderBy('ingredients.name')->orderBy('ingredients.id')->paginate(25);
-    }
-
-    public function item(Request $request, Ingredient $ingredient, BranchClock $clock)
-    {
-        abort_unless($ingredient->branch_id === $request->user()->branch_id, 404);
-        $row = $this->inventoryItemsQuery($request, $clock)->whereKey($ingredient->id)->firstOrFail();
-        $row->setRelation('presentations', $ingredient->presentations()->with('equivalentUnit')->orderBy('name')->get());
-        $row->setAttribute('batches', InventoryBatch::query()->where('branch_id', $ingredient->branch_id)->where('ingredient_id', $ingredient->id)
-            ->orderByRaw('available_quantity <= 0')->orderByRaw('expires_at IS NULL')->orderBy('expires_at')->limit(10)->get());
-        $row->setAttribute('movements', InventoryMovement::query()->with('batch')->where('branch_id', $ingredient->branch_id)
-            ->where('ingredient_id', $ingredient->id)->latest()->limit(10)->get()->map(fn ($movement) => $this->movementPayload($movement)));
-
-        return response()->json($row)->header('Cache-Control', 'no-store');
-    }
-
-    public function batches(Request $r)
-    {
-        $filters = $r->validate(['search' => 'nullable|string|max:100', 'ingredient_id' => 'nullable|integer', 'status' => 'nullable|in:available,expiring,expired,out']);
-        $today = app(BranchClock::class)->today($r->user()->branch_id)->toDateString();
-        $expiryLimit = DB::connection()->getDriverName() === 'sqlite'
-            ? "date(?, '+' || ingredients.expiry_alert_days || ' days')"
-            : 'DATE_ADD(?, INTERVAL ingredients.expiry_alert_days DAY)';
-
-        return InventoryBatch::with('ingredient.baseUnit')
-            ->join('ingredients', 'ingredients.id', '=', 'inventory_batches.ingredient_id')
-            ->select('inventory_batches.*')
-            ->where('inventory_batches.branch_id', $r->user()->branch_id)
-            ->when($filters['ingredient_id'] ?? null, fn ($q, $id) => $q->where('inventory_batches.ingredient_id', $id))
-            ->when($filters['search'] ?? null, fn ($q, $search) => $q->whereHas('ingredient', fn ($match) => $match->where('name', 'like', "%{$search}%")->orWhere('sku', 'like', "%{$search}%")))
-            ->when(($filters['status'] ?? null) === 'available', fn ($q) => $q->where('inventory_batches.available_quantity', '>', 0)->where(fn ($dates) => $dates->whereNull('inventory_batches.expires_at')->orWhereDate('inventory_batches.expires_at', '>=', $today)))
-            ->when(($filters['status'] ?? null) === 'expiring', fn ($q) => $q->where('inventory_batches.available_quantity', '>', 0)
-                ->whereDate('inventory_batches.expires_at', '>=', $today)
-                ->whereRaw("inventory_batches.expires_at <= {$expiryLimit}", [$today]))
-            ->when(($filters['status'] ?? null) === 'expired', fn ($q) => $q->where('inventory_batches.available_quantity', '>', 0)->whereDate('inventory_batches.expires_at', '<', $today))
-            ->when(($filters['status'] ?? null) === 'out', fn ($q) => $q->where('inventory_batches.available_quantity', '<=', 0))
-            ->orderByRaw('inventory_batches.expires_at IS NULL')->orderBy('inventory_batches.expires_at')->orderBy('inventory_batches.id')->paginate(30);
-    }
-
-    public function movements(Request $r)
-    {
-        $filters = $r->validate(['search' => 'nullable|string|max:100', 'ingredient_id' => 'nullable|integer', 'type' => 'nullable|string|max:40']);
-        $page = InventoryMovement::with(['ingredient.baseUnit', 'batch'])->where('branch_id', $r->user()->branch_id)
-            ->when($filters['ingredient_id'] ?? null, fn ($q, $id) => $q->where('ingredient_id', $id))
-            ->when($filters['type'] ?? null, fn ($q, $type) => $q->where('type', $type))
-            ->when($filters['search'] ?? null, fn ($q, $search) => $q->whereHas('ingredient', fn ($match) => $match->where('name', 'like', "%{$search}%")->orWhere('sku', 'like', "%{$search}%")))
-            ->latest()->paginate(30);
-        $page->setCollection($page->getCollection()->map(fn ($movement) => $this->movementPayload($movement)));
-
-        return $page;
-    }
-
-    public function alerts(Request $r, InventoryService $service)
-    {
-        Ingredient::where('branch_id', $r->user()->branch_id)->each(fn ($i) => $service->refreshAlerts($i));
-
-        return Alert::with(['ingredient', 'batch'])->where('branch_id', $r->user()->branch_id)->whereNull('resolved_at')->latest()->get();
-    }
-
-    public function adjust(Request $r, InventoryService $service, BranchClock $clock)
-    {
-        $data = $r->validate([
-            'inventory_batch_id' => 'required_without:ingredient_id|prohibits:ingredient_id|integer|exists:inventory_batches,id',
-            'ingredient_id' => 'required_without:inventory_batch_id|integer|exists:ingredients,id',
-            'quantity' => 'required|numeric|not_in:0',
-            'reason' => 'required|in:waste,expiry,preparation_error,gift,internal_use,manual,loss,initial,correction',
-            'comment' => 'nullable|string|max:1000',
-        ]);
-        $this->validateDirection($data);
-
-        if (isset($data['ingredient_id'])) {
-            return response()->json($this->adjustIngredient($r, $data, $service, $clock), 201);
-        }
-
-        $adjustment = DB::transaction(function () use ($r, $data, $service, $clock) {
-            /** @var InventoryBatch $batch */
-            $batch = InventoryBatch::query()->lockForUpdate()->findOrFail($data['inventory_batch_id']);
-            abort_unless($batch->branch_id === $r->user()->branch_id, 404);
-            if ((float) $data['quantity'] > 0 && $batch->expires_at && $batch->expires_at->toDateString() < $clock->today($batch->branch_id)->toDateString()) {
-                throw ValidationException::withMessages([
-                    'quantity' => 'No se puede agregar existencia a un lote caducado. Registra la entrada en un lote vigente.',
-                ]);
-            }
-
-            $adjustment = InventoryAdjustment::create([
-                'branch_id' => $batch->branch_id,
-                'ingredient_id' => $batch->ingredient_id,
-                'inventory_batch_id' => $batch->id,
-                'user_id' => $r->user()->id,
-                'quantity' => $data['quantity'],
-                'reason' => $data['reason'],
-                'comment' => $data['comment'] ?? null,
-            ]);
-            $service->move(
-                $batch,
-                (float) $data['quantity'],
-                in_array($data['reason'], ['waste', 'expiry', 'preparation_error', 'loss'], true) ? 'waste' : 'adjustment',
-                $r->user(),
-                $adjustment,
-                $data['reason'],
-                $data['comment'] ?? null,
-            );
-            $service->refreshAlerts($batch->ingredient);
-
-            return $adjustment;
+            return [
+                'id' => $row->id, 'name' => $row->name, 'unit' => $row->unit, 'category' => $row->category, 'category_id' => $row->category_id,
+                'is_produced' => (bool) $row->is_produced,
+                'stock' => (string) $stock, 'min_stock' => (string) $min,
+                'status' => match (true) {
+                    $min->isGreaterThan(0) && $stock->isLessThanOrEqualTo(0) => 'out',
+                    $stock->isLessThan($min) => 'low',
+                    default => 'ok',
+                },
+                'stock_value' => (string) Dec::money(Dec::max($stock, Dec::qty(0))->multipliedBy(Dec::cost($row->last_unit_cost))),
+                'next_expiry' => $row->next_expiry,
+                'expired' => $row->next_expiry !== null && $row->next_expiry < $today,
+            ];
         });
 
-        return response()->json($adjustment, 201);
+        $counts = DB::table('ingredients')
+            ->leftJoin('inventory_stock as s', fn ($j) => $j->on('s.ingredient_id', '=', 'ingredients.id')->where('s.branch_id', $branchId))
+            ->where('ingredients.active', true)
+            ->selectRaw('SUM(ingredients.min_stock > 0 AND COALESCE(s.quantity,0) <= 0) AS out_count, SUM(COALESCE(s.quantity,0) > 0 AND COALESCE(s.quantity,0) < ingredients.min_stock) AS low_count')
+            ->first();
+
+        return response()->json($page->toArray() + ['summary' => [
+            'out' => (int) $counts->out_count,
+            'low' => (int) $counts->low_count,
+            'expiring' => InventoryBatch::query()->where('branch_id', $branchId)->where('remaining_quantity', '>', 0)
+                ->whereNotNull('expires_on')->where('expires_on', '<=', now()->addDays(3)->toDateString())->count(),
+        ]]);
+    }
+
+    /** Lotes con existencia de un insumo, en el orden en que se usarán. */
+    public function batches(Request $request, Ingredient $ingredient): JsonResponse
+    {
+        return response()->json(['data' => InventoryBatch::query()->where('branch_id', $request->user()->branch_id)
+            ->where('ingredient_id', $ingredient->id)->where('remaining_quantity', '>', 0)
+            ->orderByRaw('expires_on IS NULL, expires_on, received_at, id')->get()]);
+    }
+
+    /** Kárdex: historial de entradas y salidas. */
+    public function movements(Request $request): JsonResponse
+    {
+        $request->validate(['from' => ['sometimes', 'date_format:Y-m-d'], 'to' => ['sometimes', 'date_format:Y-m-d']]);
+        $branchId = $request->user()->branch_id;
+        $range = $request->filled('from') ? $this->clock->utcRangeFor($branchId, $request->input('from'), $request->input('to')) : null;
+        $page = InventoryMovement::query()->where('branch_id', $branchId)
+            ->with('ingredient:id,name,unit', 'user:id,name')
+            ->when($request->filled('ingredient_id'), fn ($q) => $q->where('ingredient_id', $request->integer('ingredient_id')))
+            ->when($request->filled('type'), fn ($q) => $q->whereIn('type', explode(',', $request->string('type'))))
+            ->when($range, fn ($q) => $q->whereBetween('created_at', $range))
+            ->orderByDesc('id')->paginate($this->perPage($request, 50));
+
+        return response()->json($page);
     }
 
     /**
-     * Adjusts an ingredient without asking the user for a lot: removals follow
-     * FEFO across usable lots (expired lots first when the reason is expiry) and
-     * additions go to the most recent valid lot, or a new one when none exists.
+     * Ajustes: merma, caducado, uso interno, conteo físico o existencia inicial.
+     * - waste|expired|internal_use: quantity que salió (opcional batch_id).
+     * - count: counted_quantity, lo que hay físicamente; se ajusta la diferencia.
+     * - initial: quantity que entra, con unit_cost y expires_on opcionales.
      */
-    private function adjustIngredient(Request $r, array $data, InventoryService $service, BranchClock $clock): InventoryAdjustment
+    public function adjust(Request $request): JsonResponse
     {
-        return DB::transaction(function () use ($r, $data, $service, $clock) {
-            /** @var Ingredient $ingredient */
-            $ingredient = Ingredient::query()->lockForUpdate()->findOrFail($data['ingredient_id']);
-            abort_unless($ingredient->branch_id === $r->user()->branch_id, 404);
-            $quantity = (float) $data['quantity'];
-            $today = $clock->today($ingredient->branch_id)->toDateString();
-            $type = in_array($data['reason'], ['waste', 'expiry', 'preparation_error', 'loss'], true) ? 'waste' : 'adjustment';
-            $comment = $data['comment'] ?? null;
-            $lots = InventoryBatch::query()->where('ingredient_id', $ingredient->id)->where('branch_id', $ingredient->branch_id);
+        $data = $request->validate([
+            'ingredient_id' => ['required', 'integer', 'exists:ingredients,id'],
+            'type' => ['required', 'in:waste,expired,internal_use,count,initial'],
+            'quantity' => ['required_unless:type,count', 'nullable', 'numeric', 'gt:0', 'max:10000000'],
+            'counted_quantity' => ['required_if:type,count', 'nullable', 'numeric', 'min:0', 'max:10000000'],
+            'batch_id' => ['nullable', 'integer'],
+            'unit_cost' => ['nullable', 'numeric', 'min:0', 'max:1000000'],
+            'expires_on' => ['nullable', 'date_format:Y-m-d'],
+            'note' => ['nullable', 'string', 'max:255'],
+        ], ['counted_quantity.required_if' => 'Escribe cuánto hay físicamente.']);
+        if (in_array($data['type'], ['waste', 'internal_use'], true) && trim((string) ($data['note'] ?? '')) === '') {
+            throw new BusinessRuleException('Escribe qué pasó (por ejemplo: "se quemó una pizza").', 'note_required', 422, [], 'note');
+        }
 
-            if ($quantity < 0) {
-                $query = (clone $lots)->where('available_quantity', '>', 0);
-                if ($data['reason'] === 'expiry') {
-                    $query->orderByRaw('CASE WHEN expires_at IS NOT NULL AND expires_at < ? THEN 0 ELSE 1 END', [$today]);
-                } else {
-                    $query->where(fn ($q) => $q->whereNull('expires_at')->orWhereDate('expires_at', '>=', $today));
+        $user = $request->user();
+        $ingredient = Ingredient::query()->findOrFail($data['ingredient_id']);
+        $result = DB::transaction(function () use ($data, $user, $ingredient) {
+            $branchId = $user->branch_id;
+            $note = $data['note'] ?? null;
+            if ($data['type'] === 'initial') {
+                $this->inventory->receive($branchId, $ingredient->id, Dec::qty($data['quantity']), Dec::cost($data['unit_cost'] ?? $ingredient->last_unit_cost), 'initial', 'initial', [], $data['expires_on'] ?? null, $user->id, $note);
+
+                return 'Existencia registrada.';
+            }
+            if ($data['type'] === 'count') {
+                $current = $this->inventory->lock($branchId, [$ingredient->id])[$ingredient->id];
+                $diff = Dec::qty($data['counted_quantity'])->minus($current);
+                if ($diff->isZero()) {
+                    return 'El conteo coincide con el sistema. No hubo cambios.';
                 }
-                $batches = $query->orderByRaw('expires_at IS NULL')->orderBy('expires_at')->orderBy('received_at')->orderBy('id')->lockForUpdate()->get();
-                $available = (float) $batches->sum('available_quantity');
-                if ($available + .00001 < abs($quantity)) {
-                    throw ValidationException::withMessages([
-                        'quantity' => 'La salida supera la existencia disponible ('.rtrim(rtrim(number_format($available, 4, '.', ''), '0'), '.').'). Revisa la cantidad.',
-                    ]);
-                }
-                $remaining = abs($quantity);
-                $touched = [];
-                foreach ($batches as $batch) {
-                    if ($remaining <= .00001) {
-                        break;
-                    }
-                    $touched[] = [$batch, min($remaining, (float) $batch->available_quantity)];
-                    $remaining -= end($touched)[1];
-                }
+                $note = trim('Conteo físico. '.($note ?? ''));
+                $diff->isPositive()
+                    ? $this->inventory->receive($branchId, $ingredient->id, $diff, Dec::cost($ingredient->last_unit_cost), 'adjustment', 'count_correction', [], $data['expires_on'] ?? null, $user->id, $note)
+                    : $this->inventory->consume($branchId, $ingredient->id, $diff->abs(), 'count_correction', [], $user->id, $note, true);
+
+                return 'Inventario ajustado al conteo.';
+            }
+            if (! empty($data['batch_id'])) {
+                $batch = InventoryBatch::query()->where('branch_id', $branchId)->where('ingredient_id', $ingredient->id)->findOrFail($data['batch_id']);
+                $this->inventory->removeFromBatch($batch, Dec::qty($data['quantity']), $data['type'], [], $user->id, $note);
             } else {
-                $batch = (clone $lots)->where(fn ($q) => $q->whereNull('expires_at')->orWhereDate('expires_at', '>=', $today))
-                    ->orderByDesc('received_at')->orderByDesc('id')->lockForUpdate()->first();
-                if (! $batch) {
-                    $lastCost = (clone $lots)->latest('id')->value('unit_cost');
-                    $batch = InventoryBatch::create([
-                        'branch_id' => $ingredient->branch_id,
-                        'ingredient_id' => $ingredient->id,
-                        'lot_code' => 'AJUSTE-'.$ingredient->id.'-'.str_replace('-', '', $today),
-                        'received_at' => $today,
-                        'expires_at' => $ingredient->shelf_life_days ? $clock->today($ingredient->branch_id)->addDays((int) $ingredient->shelf_life_days)->toDateString() : null,
-                        'initial_quantity' => $quantity,
-                        'available_quantity' => 0,
-                        'unit_cost' => $lastCost ?? 0,
-                    ]);
-                }
-                $touched = [[$batch, $quantity]];
+                $this->inventory->consume($branchId, $ingredient->id, Dec::qty($data['quantity']), $data['type'], [], $user->id, $note);
             }
 
-            $adjustment = InventoryAdjustment::create([
-                'branch_id' => $ingredient->branch_id,
-                'ingredient_id' => $ingredient->id,
-                'inventory_batch_id' => count($touched) === 1 ? $touched[0][0]->id : null,
-                'user_id' => $r->user()->id,
-                'quantity' => $quantity,
-                'reason' => $data['reason'],
-                'comment' => $comment,
-            ]);
-            foreach ($touched as [$batch, $amount]) {
-                $service->move($batch, $quantity < 0 ? -$amount : $amount, $type, $r->user(), $adjustment, $data['reason'], $comment);
-            }
-            $service->refreshAlerts($ingredient);
-
-            return $adjustment;
+            return 'Salida registrada.';
         });
+        $this->audit->log($user, 'inventory.adjusted', 'ingredient', $ingredient->id, null, $data);
+
+        return response()->json(['message' => $result, 'stock' => (string) Dec::qty(DB::table('inventory_stock')->where('branch_id', $user->branch_id)->where('ingredient_id', $ingredient->id)->value('quantity'))]);
     }
 
-    private function validateDirection(array $data): void
+    // ---------- Insumos ----------
+
+    public function ingredients(Request $request): JsonResponse
     {
-        $quantity = (float) $data['quantity'];
-        if (in_array($data['reason'], self::REMOVAL_REASONS, true) && $quantity >= 0) {
-            throw ValidationException::withMessages([
-                'quantity' => 'La cantidad debe ser negativa para una salida, merma, pérdida o caducidad.',
-            ]);
+        $page = Ingredient::query()->with(['category:id,name', 'presentations' => fn ($q) => $q->orderByDesc('active')->with('supplier:id,name')])
+            ->when($request->filled('search'), fn ($q) => $q->where('name', 'like', '%'.$request->string('search').'%'))
+            ->when($request->has('active'), fn ($q) => $q->where('active', $request->boolean('active')))
+            ->when($request->has('is_produced'), fn ($q) => $q->where('is_produced', $request->boolean('is_produced')))
+            ->orderByDesc('active')->orderBy('name')->paginate($this->perPage($request, 50));
+
+        return response()->json($page);
+    }
+
+    public function storeIngredient(Request $request): JsonResponse
+    {
+        $data = $request->validate($this->ingredientRules(null) + [
+            'presentations' => ['sometimes', 'array', 'max:10'],
+            'presentations.*.name' => ['required', 'string', 'max:80', 'distinct'],
+            'presentations.*.content_quantity' => ['required', 'numeric', 'gt:0', 'max:10000000'],
+            'presentations.*.supplier_id' => ['nullable', 'integer', 'exists:suppliers,id'],
+        ]);
+        $ingredient = DB::transaction(function () use ($data): Ingredient {
+            $ingredient = Ingredient::query()->create(collect($data)->except('presentations')->all());
+            foreach ($data['presentations'] ?? [] as $p) {
+                $ingredient->presentations()->create($p);
+            }
+
+            return $ingredient;
+        });
+
+        return response()->json($ingredient->load('presentations'), 201);
+    }
+
+    public function updateIngredient(Request $request, Ingredient $ingredient): JsonResponse
+    {
+        $data = $request->validate($this->ingredientRules($ingredient));
+        if (isset($data['unit']) && $data['unit'] !== $ingredient->unit && DB::table('inventory_movements')->where('ingredient_id', $ingredient->id)->exists()) {
+            throw new BusinessRuleException('No se puede cambiar la unidad de un insumo que ya tiene movimientos. Crea un insumo nuevo.', 'unit_locked', 422, [], 'unit');
         }
-        if ($data['reason'] === 'initial' && $quantity <= 0) {
-            throw ValidationException::withMessages([
-                'quantity' => 'La cantidad inicial debe ser positiva.',
-            ]);
-        }
+        $ingredient->update($data);
+
+        return response()->json($ingredient->load('presentations'));
     }
 
-    private function inventoryItemsQuery(Request $request, BranchClock $clock)
+    public function storePresentation(Request $request, Ingredient $ingredient): JsonResponse
     {
-        return app(InventoryService::class)->stockQuery($request->user()->branch_id);
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:80', Rule::unique('ingredient_presentations')->where('ingredient_id', $ingredient->id)],
+            'content_quantity' => ['required', 'numeric', 'gt:0', 'max:10000000'],
+            'supplier_id' => ['nullable', 'integer', 'exists:suppliers,id'],
+        ]);
+
+        return response()->json($ingredient->presentations()->create($data), 201);
     }
 
-    private function movementPayload(InventoryMovement $movement): array
+    public function updatePresentation(Request $request, IngredientPresentation $presentation): JsonResponse
     {
-        $labels = [
-            'purchase' => 'Compra', 'sale' => 'Venta', 'production_input' => 'Uso en producción',
-            'production_output' => 'Producción terminada', 'adjustment' => 'Ajuste', 'waste' => 'Merma',
-            'return' => 'Devolución por cancelación', 'reservation' => 'Reserva',
-        ];
-        $source = match ($movement->reference_type) {
-            Purchase::class => 'Compra #'.$movement->reference_id,
-            Order::class => 'Pedido #'.$movement->reference_id,
-            ProductionBatch::class => 'Producción #'.$movement->reference_id,
-            InventoryAdjustment::class => 'Ajuste #'.$movement->reference_id,
-            default => null,
-        };
+        $presentation->update($request->validate([
+            'name' => ['sometimes', 'string', 'max:80', Rule::unique('ingredient_presentations')->where('ingredient_id', $presentation->ingredient_id)->ignore($presentation->id)],
+            'content_quantity' => ['sometimes', 'numeric', 'gt:0', 'max:10000000'],
+            'supplier_id' => ['sometimes', 'nullable', 'integer', 'exists:suppliers,id'],
+            'active' => ['sometimes', 'boolean'],
+        ]));
 
-        return $movement->toArray() + [
-            'type_label' => $labels[$movement->type] ?? 'Movimiento de inventario',
-            'origin_label' => $source,
+        return response()->json($presentation);
+    }
+
+    public function categories(): JsonResponse
+    {
+        return response()->json(['data' => IngredientCategory::query()->orderBy('sort_order')->orderBy('name')->get()]);
+    }
+
+    public function storeCategory(Request $request): JsonResponse
+    {
+        return response()->json(IngredientCategory::query()->create($request->validate([
+            'name' => ['required', 'string', 'max:80', 'unique:ingredient_categories,name'],
+            'expiry_alert_days' => ['sometimes', 'integer', 'between:0,365'],
+            'sort_order' => ['sometimes', 'integer', 'min:0', 'max:9999'],
+        ])), 201);
+    }
+
+    public function updateCategory(Request $request, IngredientCategory $category): JsonResponse
+    {
+        $category->update($request->validate([
+            'name' => ['sometimes', 'string', 'max:80', Rule::unique('ingredient_categories', 'name')->ignore($category->id)],
+            'expiry_alert_days' => ['sometimes', 'integer', 'between:0,365'],
+            'sort_order' => ['sometimes', 'integer', 'min:0', 'max:9999'],
+            'active' => ['sometimes', 'boolean'],
+        ]));
+
+        return response()->json($category);
+    }
+
+    // ---------- Proveedores ----------
+
+    public function suppliers(Request $request): JsonResponse
+    {
+        return response()->json(Supplier::query()
+            ->when($request->filled('search'), fn ($q) => $q->where('name', 'like', '%'.$request->string('search').'%'))
+            ->orderByDesc('active')->orderBy('name')->paginate($this->perPage($request, 50)));
+    }
+
+    public function storeSupplier(Request $request): JsonResponse
+    {
+        return response()->json(Supplier::query()->create($request->validate([
+            'name' => ['required', 'string', 'max:120', 'unique:suppliers,name'],
+            'phone' => ['nullable', 'string', 'max:20'],
+            'notes' => ['nullable', 'string', 'max:500'],
+        ])), 201);
+    }
+
+    public function updateSupplier(Request $request, Supplier $supplier): JsonResponse
+    {
+        $supplier->update($request->validate([
+            'name' => ['sometimes', 'string', 'max:120', Rule::unique('suppliers', 'name')->ignore($supplier->id)],
+            'phone' => ['sometimes', 'nullable', 'string', 'max:20'],
+            'notes' => ['sometimes', 'nullable', 'string', 'max:500'],
+            'active' => ['sometimes', 'boolean'],
+        ]));
+
+        return response()->json($supplier);
+    }
+
+    private function ingredientRules(?Ingredient $ingredient): array
+    {
+        $req = $ingredient ? 'sometimes' : 'required';
+
+        return [
+            'name' => [$req, 'string', 'max:120', Rule::unique('ingredients', 'name')->ignore($ingredient?->id)],
+            'category_id' => ['sometimes', 'nullable', 'integer', 'exists:ingredient_categories,id'],
+            'unit' => [$req, 'in:g,ml,pza'],
+            'min_stock' => ['sometimes', 'numeric', 'min:0', 'max:10000000'],
+            'shelf_life_days' => ['sometimes', 'nullable', 'integer', 'between:1,3650'],
+            'expiry_alert_days' => ['sometimes', 'nullable', 'integer', 'between:0,365'],
+            'is_produced' => ['sometimes', 'boolean'],
+            'active' => ['sometimes', 'boolean'],
         ];
     }
 }

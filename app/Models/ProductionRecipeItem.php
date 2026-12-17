@@ -3,13 +3,25 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class ProductionRecipeItem extends Model
 {
-    protected $fillable = ['production_recipe_id', 'ingredient_id', 'quantity'];
+    protected $table = 'production_recipe_items';
 
-    public function ingredient()
+    protected $guarded = [];
+
+    public $timestamps = false;
+
+    protected function casts(): array
     {
-        return $this->belongsTo(Ingredient::class);
+        return [
+            'quantity' => 'decimal:3',
+        ];
+    }
+
+    public function ingredient(): BelongsTo
+    {
+        return $this->belongsTo(Ingredient::class, 'ingredient_id');
     }
 }

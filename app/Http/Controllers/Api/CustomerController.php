@@ -2,318 +2,137 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Exceptions\BusinessRuleException;
 use App\Http\Controllers\Controller;
 use App\Models\Customer;
 use App\Models\CustomerAddress;
-use App\Models\LoyaltyRule;
+use App\Models\LoyaltyMovement;
 use App\Models\Order;
-use App\Services\LoyaltyService;
-use Illuminate\Database\Eloquent\Builder;
+use App\Services\Audit;
+use App\Services\Loyalty;
+use App\Support\Dec;
+use App\Support\Phone;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Validation\Rule;
 
 class CustomerController extends Controller
 {
-    public function posCustomer(Request $request, Customer $customer)
+    public function index(Request $request): JsonResponse
     {
-        abort_unless($customer->branch_id === $request->user()->branch_id, 404);
+        $search = trim($request->string('search')->toString());
+        $phone = Phone::normalize($search);
+        $customers = Customer::query()
+            ->when($search !== '', fn ($q) => $q->where(fn ($w) => $w->where('name', 'like', "%{$search}%")
+                ->when($phone && strlen($phone) >= 3, fn ($x) => $x->orWhere('phone', 'like', "%{$phone}%"))))
+            ->when($request->has('active'), fn ($q) => $q->where('active', $request->boolean('active')))
+            ->orderByDesc('last_order_at')->orderBy('name')
+            ->paginate($this->perPage($request));
 
-        return response()->json($customer->load('addresses')->only(['id', 'name', 'phone', 'active', 'addresses']))
-            ->header('Cache-Control', 'no-store');
+        return response()->json($customers);
     }
 
-    /** Phone lookup for the register: active customers only, no history or points. */
-    public function posLookup(Request $request)
+    public function show(Customer $customer): JsonResponse
     {
-        $data = $request->validate(['phone' => 'required|string|min:3|max:30']);
-        $digits = preg_replace('/\D+/', '', $data['phone']);
-        abort_if(strlen($digits) < 3, 422, 'Escribe al menos tres dígitos del teléfono.');
-
-        return response()->json(Customer::with('addresses')->where('branch_id', $request->user()->branch_id)->where('active', true)
-            ->whereRaw("REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '(', ''), ')', ''), '+', '') LIKE ?", ['%'.$digits.'%'])->orderBy('name')->limit(5)->get()
-            ->map(fn (Customer $customer) => $customer->only(['id', 'name', 'phone', 'active', 'addresses']))->all())
-            ->header('Cache-Control', 'no-store');
-    }
-
-    public function index(Request $request)
-    {
-        $filters = $request->validate([
-            'search' => 'nullable|string|max:100',
-            'active' => 'nullable|boolean',
+        return response()->json($customer->load(['addresses' => fn ($q) => $q->where('active', true)->orderByDesc('is_default')->with('zone:id,name,fee')])->toArray() + [
+            'recent_orders' => Order::query()->where('customer_id', $customer->id)->orderByDesc('confirmed_at')->limit(10)
+                ->get(['id', 'daily_number', 'business_date', 'status', 'total', 'type']),
         ]);
-
-        return Customer::with('addresses')
-            ->withSum('loyaltyTransactions as points_balance', 'points')
-            ->where('branch_id', $request->user()->branch_id)
-            ->when(
-                $filters['search'] ?? null,
-                fn ($query, $search) => $query->where(
-                    fn ($customerQuery) => $customerQuery
-                        ->where('name', 'like', "%{$search}%")
-                        ->orWhere('phone', 'like', "%{$search}%"),
-                ),
-            )
-            ->when(array_key_exists('active', $filters), fn (Builder $query) => $query->where('active', $filters['active']))
-            ->orderBy('name')
-            ->orderBy('id')
-            ->paginate(25);
     }
 
-    public function store(Request $request)
+    public function store(Request $request): JsonResponse
     {
-        return DB::transaction(function () use ($request) {
-            $data = $this->data($request);
-            $data['branch_id'] = $request->user()->branch_id;
+        $data = $this->validated($request, null);
+        $customer = Customer::query()->create($data);
 
-            return response()->json(Customer::create($data), 201);
+        return response()->json($customer, 201);
+    }
+
+    public function update(Request $request, Customer $customer): JsonResponse
+    {
+        $customer->update($this->validated($request, $customer));
+
+        return response()->json($customer);
+    }
+
+    public function storeAddress(Request $request, Customer $customer): JsonResponse
+    {
+        $data = $this->addressData($request, true);
+        $address = DB::transaction(function () use ($customer, $data): CustomerAddress {
+            $isDefault = ($data['is_default'] ?? false) || ! $customer->addresses()->where('active', true)->exists();
+            if ($isDefault) {
+                $customer->addresses()->update(['is_default' => false]);
+            }
+
+            return $customer->addresses()->create(['is_default' => $isDefault] + $data);
         });
+
+        return response()->json($address->load('zone:id,name,fee'), 201);
     }
 
-    public function show(Request $request, Customer $c, LoyaltyService $loyalty)
+    public function updateAddress(Request $request, Customer $customer, CustomerAddress $address): JsonResponse
     {
-        $this->own($request, $c);
-        $loyalty->expire($c);
-
-        return $c->load(['addresses', 'orders.items', 'loyaltyTransactions'])->append('points_balance');
-    }
-
-    public function update(Request $request, Customer $c)
-    {
-        return DB::transaction(function () use ($request, $c) {
-            $this->own($request, $c);
-            $c = Customer::query()->whereKey($c->id)->lockForUpdate()->firstOrFail();
-            $this->own($request, $c);
-            $c->update($this->data($request, true));
-
-            return $c;
-        });
-    }
-
-    public function address(Request $request, Customer $c)
-    {
-        return DB::transaction(function () use ($request, $c) {
-            $this->own($request, $c);
-            $c = Customer::query()->whereKey($c->id)->lockForUpdate()->firstOrFail();
-            $this->own($request, $c);
-            $data = $request->validate([
-                'label' => 'required|string|max:80',
-                'address' => 'required|string|max:1000',
-                'references' => 'nullable|string',
-                'map_url' => ['nullable', 'url', 'max:2048', 'regex:/^https:\/\//i'],
-                'delivery_zone' => 'nullable|string|max:100',
-                'notes' => 'nullable|string|max:1000',
-                'is_default' => 'sometimes|boolean',
-            ]);
+        abort_if($address->customer_id !== $customer->id, 404);
+        $data = $this->addressData($request, false);
+        DB::transaction(function () use ($customer, $address, $data): void {
             if ($data['is_default'] ?? false) {
-                $c->addresses()->update(['is_default' => false]);
+                $customer->addresses()->where('id', '!=', $address->id)->update(['is_default' => false]);
             }
-            $data['is_default'] = ($data['is_default'] ?? false) || ! $c->addresses()->exists();
-
-            return response()->json($c->addresses()->create($data), 201);
+            $address->update($data);
         });
+
+        return response()->json($address->load('zone:id,name,fee'));
     }
 
-    public function updateAddress(Request $request, Customer $c, CustomerAddress $a)
+    public function loyalty(Request $request, Customer $customer): JsonResponse
     {
-        return DB::transaction(function () use ($request, $c, $a) {
-            $this->own($request, $c);
-            $c = Customer::query()->whereKey($c->id)->lockForUpdate()->firstOrFail();
-            $a = $c->addresses()->whereKey($a->id)->firstOrFail();
-            $this->own($request, $c);
-            abort_unless($a->customer_id === $c->id, 404);
-            $data = $request->validate([
-                'label' => 'sometimes|required|string|max:80',
-                'address' => 'sometimes|required|string|max:1000',
-                'references' => 'nullable|string',
-                'map_url' => ['nullable', 'url', 'max:2048', 'regex:/^https:\/\//i'],
-                'delivery_zone' => 'nullable|string|max:100',
-                'notes' => 'nullable|string|max:1000',
-                'is_default' => 'sometimes|boolean',
-            ]);
-            if ($data['is_default'] ?? false) {
-                $c->addresses()->whereKeyNot($a->id)->update(['is_default' => false]);
-            }
-            if ($a->is_default && array_key_exists('is_default', $data) && ! $data['is_default']) {
-                $replacement = $c->addresses()->whereKeyNot($a->id)->oldest('id')->first();
-                if ($replacement) {
-                    $replacement->update(['is_default' => true]);
-                } else {
-                    $data['is_default'] = true;
-                }
-            }
-            $a->update($data);
-
-            return $a;
-        });
+        return response()->json(LoyaltyMovement::query()->where('customer_id', $customer->id)->orderByDesc('id')->paginate($this->perPage($request)));
     }
 
-    public function destroyAddress(Request $request, Customer $c, CustomerAddress $a)
+    public function adjustPoints(Request $request, Customer $customer, Loyalty $loyalty, Audit $audit): JsonResponse
     {
-        return DB::transaction(function () use ($request, $c, $a) {
-            $this->own($request, $c);
-            $c = Customer::query()->whereKey($c->id)->lockForUpdate()->firstOrFail();
-            $a = $c->addresses()->whereKey($a->id)->firstOrFail();
-            $this->own($request, $c);
-            abort_unless($a->customer_id === $c->id, 404);
-            $a->delete();
-
-            if ($a->is_default) {
-                $c->addresses()->oldest('id')->first()?->update(['is_default' => true]);
-            }
-
-            return response()->noContent();
-        });
-    }
-
-    public function orders(Request $request, Customer $c)
-    {
-        $this->own($request, $c);
-
-        return $c->orders()
-            ->with(['items.flavors.flavor', 'items.modifiers', 'items.components', 'payments', 'delivery'])
-            ->latest('created_at')
-            ->paginate(25);
-    }
-
-    public function loyalty(Request $request, Customer $c, LoyaltyService $loyalty)
-    {
-        $this->own($request, $c);
-        $loyalty->expire($c);
-
-        return [
-            'points_balance' => $c->fresh()->points_balance,
-            'transactions' => $c->loyaltyTransactions()->with(['rule', 'order'])->latest()->paginate(50),
-            'redemptions' => $c->loyaltyRedemptions()->with('order')->latest()->limit(50)->get(),
-        ];
-    }
-
-    public function rules(Request $request)
-    {
-        return LoyaltyRule::where('branch_id', $request->user()->branch_id)->get();
-    }
-
-    public function storeRule(Request $request)
-    {
-        $data = $this->ruleData($request);
-        $data['branch_id'] = $request->user()->branch_id;
-        $data['threshold'] ??= 1;
-
-        return response()->json(LoyaltyRule::create($data), 201);
-    }
-
-    public function updateRule(Request $request, LoyaltyRule $rule)
-    {
-        $this->ownRule($request, $rule);
-        $rule->update($this->ruleData($request, $rule, true));
-
-        return $rule->fresh();
-    }
-
-    public function destroyRule(Request $request, LoyaltyRule $rule)
-    {
-        $this->ownRule($request, $rule);
-        $rule->update(['active' => false]);
-
-        return response()->noContent();
-    }
-
-    public function adjustPoints(Request $request, Customer $c, LoyaltyService $loyalty)
-    {
-        $this->own($request, $c);
         $data = $request->validate([
-            'points' => 'required|numeric|not_in:0',
-            'comment' => 'required|string|max:1000',
-            'expires_at' => 'nullable|date|after:now',
-        ]);
+            'points' => ['required', 'numeric', 'not_in:0', 'between:-100000,100000'],
+            'note' => ['required', 'string', 'min:3', 'max:255'],
+        ], ['note.required' => 'Escribe el motivo del ajuste.', 'points.not_in' => 'Los puntos no pueden ser 0.']);
+        $movement = DB::transaction(fn () => $loyalty->adjust($request->user()->branch_id, $customer, Dec::money($data['points']), $data['note'], $request->user()->id));
+        $audit->log($request->user(), 'loyalty.adjusted', 'customer', $customer->id, null, $data);
 
-        return response()->json($loyalty->adjust(
-            $c,
-            (float) $data['points'],
-            $request->user(),
-            $data['comment'],
-            $data['expires_at'] ?? null,
-        ), 201);
+        return response()->json(['movement' => $movement, 'points_balance' => $movement->balance_after]);
     }
 
-    public function redeem(Request $request, Customer $c, LoyaltyService $loyalty)
+    private function validated(Request $request, ?Customer $customer): array
     {
-        $this->own($request, $c);
-        $branchId = $request->user()->branch_id;
         $data = $request->validate([
-            'points' => 'required|numeric|gt:0',
-            'order_id' => [
-                'required',
-                Rule::exists('orders', 'id')->where(
-                    fn ($query) => $query
-                        ->where('branch_id', $branchId)
-                        ->where('customer_id', $c->id)
-                        ->whereIn('status', ['draft', 'pending_payment']),
-                ),
-            ],
+            'phone' => [$customer ? 'sometimes' : 'required', 'string', 'max:20'],
+            'name' => [$customer ? 'sometimes' : 'required', 'string', 'max:120'],
+            'notes' => ['sometimes', 'nullable', 'string', 'max:500'],
+            'active' => ['sometimes', 'boolean'],
         ]);
-        $order = Order::where('branch_id', $branchId)
-            ->where('customer_id', $c->id)
-            ->whereIn('status', ['draft', 'pending_payment'])
-            ->findOrFail($data['order_id']);
+        if (isset($data['phone'])) {
+            if (! Phone::isValid($data['phone'])) {
+                throw new BusinessRuleException('El teléfono debe tener 10 dígitos.', 'invalid_phone', 422, [], 'phone');
+            }
+            $data['phone'] = Phone::normalize($data['phone']);
+            $taken = Customer::query()->where('phone', $data['phone'])->when($customer, fn ($q) => $q->where('id', '!=', $customer->id))->first();
+            if ($taken) {
+                throw new BusinessRuleException("Ese teléfono ya es de {$taken->name}.", 'duplicate_phone', 422, ['customer_id' => $taken->id], 'phone');
+            }
+        }
 
-        return response()->json(
-            $loyalty->redeem($c, $data['points'], $request->user(), $order),
-            201,
-        );
+        return $data;
     }
 
-    private function data(Request $request, bool $partial = false): array
+    private function addressData(Request $request, bool $creating): array
     {
-        $sometimes = $partial ? 'sometimes|' : '';
-
         return $request->validate([
-            'name' => $sometimes.'required|string|max:150',
-            'phone' => $sometimes.'required|string|max:30',
-            'email' => 'nullable|email',
-            'birth_date' => 'nullable|date',
-            'notes' => 'nullable|string',
-            'active' => 'sometimes|boolean',
-        ]);
-    }
-
-    private function own(Request $request, Customer $customer): void
-    {
-        abort_unless($customer->branch_id === $request->user()->branch_id, 404);
-    }
-
-    private function ownRule(Request $request, LoyaltyRule $rule): void
-    {
-        abort_unless($rule->branch_id === $request->user()->branch_id, 404);
-    }
-
-    private function ruleData(Request $request, ?LoyaltyRule $rule = null, bool $partial = false): array
-    {
-        $type = $request->input('type', $rule?->type);
-        $requiresIds = in_array($type, ['product', 'category'], true);
-        $conditionsTable = $type === 'category' ? 'product_categories' : 'products';
-        $sometimes = $partial ? 'sometimes|' : '';
-        $conditionsRule = $requiresIds && ! $partial ? 'required|' : 'nullable|';
-
-        return $request->validate([
-            'name' => $sometimes.'required|string|max:150',
-            'type' => $sometimes.'required|in:per_amount,per_order,product,category,promotion,birthday',
-            'threshold' => ($type === 'per_amount' && ! $partial ? 'required|' : 'sometimes|').'numeric|gt:0',
-            'points' => $sometimes.'required|numeric|gt:0',
-            'expires_days' => 'nullable|integer|min:1|max:3650',
-            'conditions' => $conditionsRule.'array:ids,starts_at,ends_at',
-            'conditions.ids' => ($requiresIds && ! $partial ? 'required|' : 'sometimes|').'array|min:1',
-            'conditions.ids.*' => [
-                'integer',
-                'distinct',
-                Rule::exists($conditionsTable, 'id')->where(
-                    fn ($query) => $query->where('branch_id', $request->user()->branch_id),
-                ),
-            ],
-            'conditions.starts_at' => 'nullable|date',
-            'conditions.ends_at' => 'nullable|date|after_or_equal:conditions.starts_at',
-            'courtesy_eligible' => 'sometimes|boolean',
-            'active' => 'sometimes|boolean',
+            'label' => ['sometimes', 'string', 'max:40'],
+            'address' => [$creating ? 'required' : 'sometimes', 'string', 'max:255'],
+            'references' => ['sometimes', 'nullable', 'string', 'max:255'],
+            'map_url' => ['sometimes', 'nullable', 'url', 'max:500'],
+            'delivery_zone_id' => ['sometimes', 'nullable', 'integer', 'exists:delivery_zones,id'],
+            'is_default' => ['sometimes', 'boolean'],
+            'active' => ['sometimes', 'boolean'],
         ]);
     }
 }

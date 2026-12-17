@@ -2,9 +2,15 @@
 
 return [
 
-    'system_admin_email' => env('SYSTEM_ADMIN_EMAIL'),
-    'firebase_service_account_json' => env('FIREBASE_SERVICE_ACCOUNT_JSON'),
-    'firebase_service_account_path' => env('FIREBASE_SERVICE_ACCOUNT_PATH', storage_path('app/firebase-service-account.json')),
+    // Cuenta de servicio de Firebase para avisos push (FCM HTTP v1).
+    // FIREBASE_CREDENTIALS_PATH: ruta al .json, fuera de public/.
+    // FIREBASE_CREDENTIALS_JSON: alternativa con el contenido (JSON o base64).
+    'firebase' => [
+        'credentials_path' => env('FIREBASE_CREDENTIALS_PATH'),
+        'credentials_json' => env('FIREBASE_CREDENTIALS_JSON'),
+        // after_response (por defecto, sin procesos extra), queue (con worker) o sync (pruebas).
+        'send_mode' => env('PUSH_SEND_MODE', 'after_response'),
+    ],
 
     /*
     |--------------------------------------------------------------------------

@@ -5,9 +5,6 @@
          colors="true"
 >
     <testsuites>
-        <testsuite name="Unit">
-            <directory>tests/Unit</directory>
-        </testsuite>
         <testsuite name="Feature">
             <directory>tests/Feature</directory>
         </testsuite>
@@ -23,9 +20,15 @@
         <env name="BCRYPT_ROUNDS" value="4"/>
         <env name="BROADCAST_CONNECTION" value="null"/>
         <env name="CACHE_STORE" value="array"/>
-        <env name="CORS_ALLOWED_ORIGINS" value="https://example.test, https://espinazodeldiablo.site/"/>
-        <env name="DB_CONNECTION" value="sqlite"/>
-        <env name="DB_DATABASE" value=":memory:"/>
+        <!-- Las pruebas usan MariaDB real (mismo motor que producción). -->
+        <env name="DB_CONNECTION" value="mariadb"/>
+        <env name="DB_HOST" value="127.0.0.1" force="false"/>
+        <env name="DB_PORT" value="33100" force="false"/>
+        <env name="DB_DATABASE" value="pizzeria_test" force="false"/>
+        <env name="DB_USERNAME" value="root" force="false"/>
+        <env name="DB_PASSWORD" value="test" force="false"/>
+        <env name="PUSH_SEND_MODE" value="sync"/>
+        <env name="FIREBASE_CREDENTIALS_PATH" value=""/>
         <env name="DB_URL" value=""/>
         <env name="MAIL_MAILER" value="array"/>
         <env name="QUEUE_CONNECTION" value="sync"/>

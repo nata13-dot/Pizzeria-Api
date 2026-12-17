@@ -3,39 +3,29 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class ProductionRecipe extends Model
 {
-    protected $fillable = [
-        'branch_id',
-        'output_ingredient_id',
-        'name',
-        'yield_quantity',
-        'yield_unit_id',
-        'shelf_life_days',
-        'active',
-    ];
+    protected $table = 'production_recipes';
+
+    protected $guarded = [];
 
     protected function casts(): array
     {
         return [
-            'output_ingredient_id' => 'integer',
-            'yield_quantity' => 'decimal:4',
+            'yield_quantity' => 'decimal:3',
             'active' => 'boolean',
         ];
     }
 
-    public function items()
+    public function items(): HasMany
     {
-        return $this->hasMany(ProductionRecipeItem::class);
+        return $this->hasMany(ProductionRecipeItem::class, 'production_recipe_id');
     }
 
-    public function yieldUnit()
-    {
-        return $this->belongsTo(Unit::class, 'yield_unit_id');
-    }
-
-    public function outputIngredient()
+    public function output(): BelongsTo
     {
         return $this->belongsTo(Ingredient::class, 'output_ingredient_id');
     }

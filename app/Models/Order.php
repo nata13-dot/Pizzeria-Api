@@ -3,77 +3,63 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class Order extends Model
 {
-    protected $fillable = [
-        'branch_id', 'user_id', 'idempotency_key', 'customer_id', 'order_date', 'daily_number', 'status', 'type', 'sales_channel',
-        'scheduled_at', 'pending_expires_at', 'contact_name', 'contact_phone', 'subtotal', 'discount', 'delivery_fee', 'total',
-        'courtesy', 'collect_on_delivery', 'inventory_deducted', 'stock_warnings', 'stock_shortage_authorized_by',
-        'stock_shortage_authorized_at', 'notes',
-    ];
+    protected $table = 'orders';
+
+    protected $guarded = [];
 
     protected function casts(): array
     {
         return [
-            'order_date' => 'date',
-            'scheduled_at' => 'datetime',
-            'pending_expires_at' => 'datetime',
-            'courtesy' => 'boolean',
-            'collect_on_delivery' => 'boolean',
-            'inventory_deducted' => 'boolean',
-            'stock_warnings' => 'array',
-            'stock_shortage_authorized_at' => 'datetime',
+            'business_date' => 'date:Y-m-d',
+            'scheduled_for' => 'datetime',
+            'subtotal' => 'decimal:2',
+            'discount' => 'decimal:2',
+            'points_discount' => 'decimal:2',
+            'delivery_fee' => 'decimal:2',
+            'total' => 'decimal:2',
+            'paid_total' => 'decimal:2',
+            'confirmed_at' => 'datetime',
+            'kitchen_notified_at' => 'datetime',
+            'preparing_at' => 'datetime',
+            'ready_at' => 'datetime',
+            'completed_at' => 'datetime',
+            'cancelled_at' => 'datetime',
         ];
     }
 
-    public function user()
+    public function items(): HasMany
     {
-        return $this->belongsTo(User::class);
+        return $this->hasMany(OrderItem::class, 'order_id');
     }
 
-    public function shortageAuthorizer()
+    public function delivery(): HasOne
     {
-        return $this->belongsTo(User::class, 'stock_shortage_authorized_by');
+        return $this->hasOne(OrderDelivery::class, 'order_id');
     }
 
-    public function customer()
+    public function payments(): HasMany
     {
-        return $this->belongsTo(Customer::class);
+        return $this->hasMany(OrderPayment::class, 'order_id');
     }
 
-    public function items()
+    public function history(): HasMany
     {
-        return $this->hasMany(OrderItem::class);
+        return $this->hasMany(OrderStatusHistory::class, 'order_id');
     }
 
-    public function payments()
+    public function customer(): BelongsTo
     {
-        return $this->hasMany(OrderPayment::class);
+        return $this->belongsTo(Customer::class, 'customer_id');
     }
 
-    public function delivery()
+    public function user(): BelongsTo
     {
-        return $this->hasOne(OrderDeliveryDetail::class);
-    }
-
-    public function histories()
-    {
-        return $this->hasMany(OrderStatusHistory::class);
-    }
-
-    public function documents()
-    {
-        return $this->hasMany(OrderDocument::class);
-    }
-
-    public function reservations()
-    {
-        return $this->hasMany(StockReservation::class);
-    }
-
-    public function loyaltyRedemptions()
-    {
-        return $this->hasMany(LoyaltyRedemption::class);
+        return $this->belongsTo(User::class, 'user_id');
     }
 }

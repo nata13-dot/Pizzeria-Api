@@ -3,23 +3,38 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class PurchaseItem extends Model
 {
-    protected $fillable = ['purchase_id', 'ingredient_id', 'ingredient_presentation_id', 'presentations_quantity', 'base_quantity', 'total_cost', 'base_unit_cost', 'expires_at', 'lot_code'];
+    protected $table = 'purchase_items';
+
+    protected $guarded = [];
 
     protected function casts(): array
     {
-        return ['expires_at' => 'date'];
+        return [
+            'presentation_quantity' => 'decimal:3',
+            'quantity' => 'decimal:3',
+            'total_cost' => 'decimal:2',
+            'unit_cost' => 'decimal:6',
+            'expires_on' => 'date:Y-m-d',
+        ];
     }
 
-    public function ingredient()
+    public function ingredient(): BelongsTo
     {
-        return $this->belongsTo(Ingredient::class);
+        return $this->belongsTo(Ingredient::class, 'ingredient_id');
     }
 
-    public function presentation()
+    public function presentation(): BelongsTo
     {
-        return $this->belongsTo(IngredientPresentation::class, 'ingredient_presentation_id');
+        return $this->belongsTo(IngredientPresentation::class, 'presentation_id');
+    }
+
+    public function batch(): HasOne
+    {
+        return $this->hasOne(InventoryBatch::class, 'purchase_item_id');
     }
 }
