@@ -49,6 +49,9 @@ class V1Import
     /** @var array<int,int> */
     private array $sizeMap = [];
 
+    /** @var array<string,mixed>|null recetas que la v1 no tenía */
+    private ?array $supplements = null;
+
     /** @var array<int,int> */
     private array $flavorMap = [];
 
@@ -328,12 +331,23 @@ class V1Import
         $label = "{$productName} {$variant->name}";
         if ($flavorIds === []) {
             $base = $full[0] ?? [];
+            if ($base === []) {
+                $base = $this->supplement('tamaños', $productName, $variant->name) ?? [];
+            }
             $own = [];
         } else {
             $withRecipe = array_intersect_key($full, $flavorIds);
             [$base, $own] = self::splitRecipes($withRecipe);
             $base = self::addMaps($base, $full[0] ?? []);
             $missing = array_diff_key($flavorIds, $withRecipe);
+            foreach ($missing as $v1Flavor => $flavorId) {
+                $flavorName = (string) DB::table('flavors')->where('id', $flavorId)->value('name');
+                $items = $this->supplement('sabores', $productName, $variant->name, $flavorName);
+                if ($items !== null && $base !== []) {
+                    $own[$v1Flavor] = $items;
+                    unset($missing[$v1Flavor]);
+                }
+            }
             if ($missing !== []) {
                 $names = DB::table('flavors')->whereIn('id', array_values($missing))->pluck('name')->implode(', ');
                 $this->warnings[] = "Receta faltante en «{$label}» para: {$names}. No se podrán vender hasta completarla en Recetas.";
@@ -360,6 +374,36 @@ class V1Import
         }
 
         return $states;
+    }
+
+    /**
+     * Receta de database/data/recetas_complementarias.php para lo que la v1 no tenía.
+     *
+     * @return array<int,BigDecimal>|null insumo v2 → cantidad; null si no hay o si un insumo no existe
+     */
+    private function supplement(string $kind, string $product, string $size, ?string $flavor = null): ?array
+    {
+        $this->supplements ??= require database_path('data/recetas_complementarias.php');
+        $entry = $flavor === null
+            ? ($this->supplements[$kind][trim($product)][trim($size)] ?? null)
+            : ($this->supplements[$kind][trim($product)][trim($flavor)][trim($size)] ?? null);
+        if (! $entry) {
+            return null;
+        }
+        $label = trim("{$product} {$size}".($flavor ? " · {$flavor}" : ''));
+        $items = [];
+        foreach ($entry as $name => $quantity) {
+            $id = DB::table('ingredients')->where('name', $name)->value('id');
+            if (! $id) {
+                $this->warnings[] = "Receta complementaria de «{$label}»: no existe el insumo «{$name}»; no se aplicó.";
+
+                return null;
+            }
+            $items[(int) $id] = Dec::qty($quantity);
+        }
+        $this->count('recetas complementarias');
+
+        return $items;
     }
 
     /**
